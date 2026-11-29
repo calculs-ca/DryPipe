@@ -2396,7 +2396,7 @@ class Cli:
             if len(submitted_arrays) == 0:
                 return
 
-            yield ["array_n", "job_id", *squeue_columns, "filters"]
+            yield ["array_n", "job_id", *squeue_columns, "selection"]
 
             for array_n, job_id, job_file in submitted_arrays:
                 yield row_of_array(array_n, job_id, job_file)
