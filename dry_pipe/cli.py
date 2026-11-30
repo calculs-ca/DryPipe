@@ -2031,7 +2031,7 @@ class Cli:
                 self.feedback.info("nothing submitted")
                 return
 
-        launch_loop = unfinished_loop or LaunchLoop.create(atm, task_keys)
+        launch_loop = unfinished_loop or LaunchLoop.create(atm, task_keys, self._selection_label(args))
         launch_loop.append_options(loop_options)
 
         def submits_of(keys):
@@ -2408,7 +2408,10 @@ class Cli:
             def row(cells):
                 # error rows have a single cell, pad them so that filters stay in the last column
                 padding = [""] * (len(squeue_columns) - len(cells))
-                return [f"array.{array_n}", job_id, *cells, *padding, self._filters_of_submit(job_file)]
+                selection = (
+                    LaunchLoop.squeue_label_of_array(array_task_manager, array_n) or self._filters_of_submit(job_file)
+                )
+                return [f"array.{array_n}", job_id, *cells, *padding, selection]
 
             # -r expands the array into one line per task, the resources (tres-alloc), the wall
             # time and the account are the same for all tasks of an array
@@ -2477,11 +2480,17 @@ class Cli:
             former_options = [a for a in recorded_args if a.startswith(("--filter", "--py-filter", "--func-filter", "--limit"))]
             return shlex.join(former_options) if len(former_options) > 0 else "unparsable submit command"
 
+        return self._selection_label(submit_args)
+
+    @staticmethod
+    def _selection_label(args):
+        """display only: the selection options of parsed args, as a command line"""
+
         def given_filters():
-            for option, value in getattr(submit_args, "where_conditions", []):
+            for option, value in getattr(args, "where_conditions", []):
                 yield f"{option}={value}"
-            if getattr(submit_args, "limit", None) is not None:
-                yield f"--limit={submit_args.limit}"
+            if getattr(args, "limit", None) is not None:
+                yield f"--limit={args.limit}"
 
         return shlex.join(given_filters())
 

@@ -136,7 +136,8 @@ class LoopLock:
 class LaunchLoop:
     """
     .drypipe/<array-key>/loop.<n>.<state>.tsv, state is running, complete or abandoned.
-    The keys of the loop, in submit order, followed by a "# array.<x>" comment per array submitted by the loop,
+    A "# selection label: ..." comment with the selection options the loop was started with, only displayed,
+    the keys of the loop, in submit order, followed by a "# array.<x>" comment per array submitted by the loop,
     written before its sbatch: an array is submitted only if its array.<x>.job.<job_id> exists.
     A "# options: ..." comment is appended each time the loop is started or resumed, the last one wins.
     """
@@ -185,7 +186,7 @@ class LaunchLoop:
             f.write(f"# options: {shlex.join(options)}\n")
 
     @staticmethod
-    def create(array_task_manager, task_keys):
+    def create(array_task_manager, task_keys, selection_label=""):
 
         def next_number():
             numbers = [
@@ -196,10 +197,27 @@ class LaunchLoop:
 
         path = Path(array_task_manager.array_task_control_dir(), f"loop.{next_number()}.running.tsv")
         with open(path, "w") as f:
+            f.write(f"# selection label: {selection_label}\n")
             for task_key in task_keys:
                 f.write(f"{task_key}\n")
 
         return LaunchLoop(array_task_manager, path)
+
+    @staticmethod
+    def squeue_label_of_array(array_task_manager, array_n):
+        """display only (array-squeue): "<selection>  (loop N, part P)", None when no loop submitted the array"""
+        loops = (
+            LaunchLoop(array_task_manager, path)
+            for path in LaunchLoop._loop_files(array_task_manager.array_task_control_dir())
+        )
+        launch_loop = next((loop for loop in loops if array_n in loop._submitted_array_numbers()), None)
+        if launch_loop is None:
+            return None
+
+        prefix = "# selection label:"
+        selection_label = next((line[len(prefix):].strip() for line in launch_loop._lines() if line.startswith(prefix)), "")
+        part = sorted(launch_loop._submitted_array_numbers()).index(array_n) + 1
+        return f"{selection_label}  (loop {launch_loop.number()}, part {part})"
 
     def number(self):
         return int(self.path.name.split(".")[1])

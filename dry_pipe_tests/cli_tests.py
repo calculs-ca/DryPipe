@@ -1159,6 +1159,24 @@ class CliArraySubmitLoopTests(BasePipelineTest):
 
         self.assertEqual(LaunchLoop.unfinished(atm).remaining_keys(), self.all_children[2:])
 
+    def test_squeue_label_of_array(self):
+        atm = self.prepare()
+        self.run_loop(LaunchLoop.create(atm, self.all_children, "'--where-key=t*'"), [8, 4, 0])
+
+        self.assertEqual(LaunchLoop.squeue_label_of_array(atm, 0), "'--where-key=t*'  (loop 1, part 1)")
+        self.assertEqual(LaunchLoop.squeue_label_of_array(atm, 1), "'--where-key=t*'  (loop 1, part 2)")
+        self.assertIsNone(LaunchLoop.squeue_label_of_array(atm, 2))
+
+    def test_loop_started_by_the_cli_saves_its_selection_label(self):
+        self.prepare()
+        with unittest.mock.patch('dry_pipe.cli.count_queued_jobs', lambda account, timeout_secs: 0):
+            self.cli('--loop', '--max-queued=10', '--margin=0', '--min-batch=1', '--where-key=t0*', '--yes')
+
+        self.assertEqual(
+            LaunchLoop.squeue_label_of_array(self.array_task_manager_of_sandbox(), 0),
+            "'--where-key=t0*'  (loop 1, part 1)"
+        )
+
     def mark_array_as_submitted(self):
         Path(self.array_control_dir, "array.0.tsv").write_text("t01\n")
         Path(self.array_control_dir, "array.0.job.1000").write_text("sbatch\n")
