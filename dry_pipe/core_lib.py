@@ -3,8 +3,11 @@ import logging
 import os
 import subprocess
 import re
+import signal
+import sys
 import time
 import traceback
+from contextlib import contextmanager
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
 
@@ -12,6 +15,35 @@ from logging.handlers import RotatingFileHandler
 class CliUserError(Exception):
     """A failure caused by the user's input or environment: the message is enough, no stack trace"""
     explainer = None
+
+
+@contextmanager
+def critical_section(warning):
+    """
+    CTRL+C inside the block asks whether to kill now, or to wait for the block to complete,
+    waiting is the default, and the only choice when there is no terminal to ask
+    """
+    interrupted = False
+
+    def ask_kill_or_wait(signum, frame):
+        nonlocal interrupted
+        if sys.stdin.isatty():
+            try:
+                answer = input(f"\n{warning}\n[w]ait or [k]ill ? (w) ")
+            except EOFError:
+                answer = ""
+            if answer.strip().lower().startswith("k"):
+                raise KeyboardInterrupt
+        interrupted = True
+
+    previous_handler = signal.signal(signal.SIGINT, ask_kill_or_wait)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous_handler)
+
+    if interrupted:
+        raise KeyboardInterrupt
 
 
 def instance_log_file(pipeline_instance_dir):
@@ -55,7 +87,7 @@ class RetryableRsyncException(Exception):
 
 class PortablePopen:
 
-    def __init__(self, process_args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=None, shell=False, stdin=None):
+    def __init__(self, process_args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=None, shell=False, stdin=None, start_new_session=False):
 
         if stdout is None:
             raise Exception(f"stdout can't be None")
@@ -74,7 +106,8 @@ class PortablePopen:
             stderr=stderr,
             shell=shell,
             env=env,
-            stdin=stdin
+            stdin=stdin,
+            start_new_session=start_new_session
         )
 
     def __enter__(self):

@@ -291,8 +291,9 @@ class SlurmArrayBatchSubmit:
         self.post_submit_func = post_submit_func
         self.task_keys = task_keys
 
-    def invoke(self, fake_job_id=None):
-        
+    def invoke(self, fake_job_id=None, sbatch_in_own_session=False):
+        """sbatch_in_own_session: a CTRL+C in the terminal doesn't kill sbatch before it returns the job id"""
+
         written_array_file = self.pre_submit_func()
 
         if fake_job_id is not None:
@@ -304,7 +305,7 @@ class SlurmArrayBatchSubmit:
             else:
                 self.array_task_manager.logger().info("sbatch command: %s", shlex.join(self.sbatch_command))
                 try:
-                    with PortablePopen(self.sbatch_command) as p:
+                    with PortablePopen(self.sbatch_command, start_new_session=sbatch_in_own_session) as p:
                         out, err = p.communicate()
                         if p.popen.returncode != 0:
                             raise SbatchRejected(err.strip())

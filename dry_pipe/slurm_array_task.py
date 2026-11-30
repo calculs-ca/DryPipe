@@ -74,10 +74,10 @@ class SlurmArrayParentTask:
 
         return list(sbatch_lines())
 
-    def call_sbatch(self, command_args):
+    def call_sbatch(self, command_args, sbatch_in_own_session=False):
         cmd = " ".join(command_args)
         with self.task_process.create_time_logger("sbatch invocation", self.task_process.task_logger.debug):
-            with PortablePopen(cmd, shell=True) as p:
+            with PortablePopen(cmd, shell=True, start_new_session=sbatch_in_own_session) as p:
                 p.wait_and_raise_if_non_zero()
                 return p.stdout_as_string().strip()
 
@@ -472,6 +472,7 @@ class SlurmArrayParentTask:
         restart_failed=False, call_sbatch_mockup=None, include_pre_launch=False, dry_run=False,
         auto_restart_manager=None,
         alternate_logger=None,
+        sbatch_in_own_session=False,
     ):
 
         if alternate_logger is not None:
@@ -513,7 +514,7 @@ class SlurmArrayParentTask:
                     call_sbatch_func = lambda: self._sbatch_mockup_launch_as_local_proceses()
                 else:
                     this_logger.info("will submit array: %s", " ".join(command_args))
-                    call_sbatch_func = lambda: self.call_sbatch(command_args)
+                    call_sbatch_func = lambda: self.call_sbatch(command_args, sbatch_in_own_session)
 
                 job_id = call_sbatch_func()
                 if job_id is None:

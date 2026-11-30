@@ -30,7 +30,7 @@ from pathlib import Path
 from dry_pipe import PortablePopen, DryPipe, TaskConf
 from dry_pipe.array_launch_loop import LaunchLoop, LoopIsRunning, LoopLock, account_of_sbatch_options, count_queued_jobs
 from dry_pipe import cli_completion
-from dry_pipe.core_lib import CliUserError, func_from_mod_func, is_inside_slurm_job, create_instance_logger
+from dry_pipe.core_lib import CliUserError, func_from_mod_func, is_inside_slurm_job, create_instance_logger, critical_section
 from dry_pipe.frozen_dag_generator import FrozenDAGGenerator
 from dry_pipe.task_classifier import TaskClassifier, TaskClassifyContext
 from dry_pipe.pipeline_instance import Monitor, PipelineInstance
@@ -1543,10 +1543,12 @@ class Cli:
 
         array_parent_task = SlurmArrayParentTask(task_process)
 
-        array_parent_task.prepare_and_launch_next_array(
-            restart_failed=True,
-            include_pre_launch=self.parsed_args.include_pre_launch
-        )
+        with critical_section("arrays are being submitted, killing now can leave slurm jobs unknown to drypipe"):
+            array_parent_task.prepare_and_launch_next_array(
+                restart_failed=True,
+                include_pre_launch=self.parsed_args.include_pre_launch,
+                sbatch_in_own_session=True
+            )
 
     def _tail(self):
         if hasattr(self.parsed_args, 'tail') and self.parsed_args.tail:
@@ -1752,7 +1754,10 @@ class Cli:
 
         for submit in submits:
             try:
-                submit.invoke()
+                with critical_section(
+                    f"array.{submit.array_number} is being submitted, killing now can leave slurm jobs unknown to drypipe"
+                ):
+                    submit.invoke(sbatch_in_own_session=True)
             except SbatchRejected as e:
                 raise ArraySubmitRejected(f"sbatch rejected the array submission:\n{e}")
             launch_count += len(submit.task_keys)
@@ -3541,6 +3546,9 @@ def handle_script_lib_main():
         if e.explainer:
             CliFeedback().info(e.explainer)
         sys.exit(1)
+    except KeyboardInterrupt:
+        # the conventional exit code of a process killed by SIGINT
+        sys.exit(130)
     except Exception as e:
         logging.exception(e)
         raise

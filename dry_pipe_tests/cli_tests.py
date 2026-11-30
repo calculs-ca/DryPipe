@@ -1109,19 +1109,31 @@ class CliArraySubmitLoopTests(BasePipelineTest):
             ["# array.0", "# array.1", ""]
         )
 
-    def test_ctrl_c_during_submit_stops_after_the_submit(self):
+    def ctrl_c_during_submit(self, launch_loop, answer):
+        with unittest.mock.patch("sys.stdin.isatty", return_value=True), \
+                unittest.mock.patch("builtins.input", return_value=answer):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_loop(launch_loop, [5], before_submit=lambda: os.kill(os.getpid(), signal.SIGINT))
+
+    def test_ctrl_c_during_submit_then_wait_stops_after_the_submit(self):
         launch_loop = LaunchLoop.create(self.prepare(), self.all_children)
 
-        with self.assertRaises(SystemExit):
-            self.run_loop(launch_loop, [5], before_submit=lambda: os.kill(os.getpid(), signal.SIGINT))
+        self.ctrl_c_during_submit(launch_loop, "w")
 
         self.assertTrue(Path(self.array_control_dir, "array.0.job.1000").exists())
         self.assertEqual(launch_loop.remaining_keys(), self.all_children[3:])
 
+    def test_ctrl_c_during_submit_then_kill_stops_before_the_submit(self):
+        launch_loop = LaunchLoop.create(self.prepare(), self.all_children)
+
+        self.ctrl_c_during_submit(launch_loop, "k")
+
+        self.assertFalse(Path(self.array_control_dir, "array.0.job.1000").exists())
+
     def test_ctrl_c_while_sleeping_stops_the_loop(self):
         launch_loop = LaunchLoop.create(self.prepare(), self.all_children)
 
-        with self.assertRaises(SystemExit):
+        with self.assertRaises(KeyboardInterrupt):
             self.run_loop(launch_loop, [10], sleep=lambda secs: os.kill(os.getpid(), signal.SIGINT))
 
         self.assertTrue(self.loop_file(1, "running").exists())

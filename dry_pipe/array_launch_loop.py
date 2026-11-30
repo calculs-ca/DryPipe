@@ -14,6 +14,7 @@ from datetime import datetime
 from pathlib import Path
 
 from dry_pipe import PortablePopen
+from dry_pipe.core_lib import critical_section
 from dry_pipe.slurm_arrays import SbatchRejected
 
 
@@ -258,7 +259,7 @@ class LaunchLoop:
 
     def run(
         self, max_queued, margin, min_batch, sleep_secs, tasks_per_job, count_queued_jobs, submits_of,
-        sleep=time.sleep, invoke_submit=lambda submit: submit.invoke()
+        sleep=time.sleep, invoke_submit=lambda submit: submit.invoke(sbatch_in_own_session=True)
     ):
         """
         submits_of(task_keys) returns the SlurmArrayBatchSubmits of task_keys, the loop exits when all its
@@ -277,20 +278,24 @@ class LaunchLoop:
                 _print(f"loop {self.number()} stopped by signal {signum}")
                 sys.exit(1)
 
-        previous_handlers = {signum: signal.signal(signum, stop) for signum in (signal.SIGTERM, signal.SIGINT)}
+        previous_sigterm_handler = signal.signal(signal.SIGTERM, stop)
 
         def submit(task_keys):
             nonlocal is_submitting
             is_submitting = True
             try:
                 for array_submit in submits_of(task_keys):
-                    with open(self.path, "a") as f:
-                        f.write(f"# array.{array_submit.array_number}\n")
-                    try:
-                        invoke_submit(array_submit)
-                        _print(f"submitted array.{array_submit.array_number} with {len(array_submit.task_keys)} tasks")
-                    except SbatchRejected as e:
-                        _print(f"sbatch rejected array.{array_submit.array_number}, will retry next cycle:\n{e}")
+                    with critical_section(
+                        f"array.{array_submit.array_number} is being submitted, "
+                        "killing now can leave slurm jobs unknown to drypipe"
+                    ):
+                        with open(self.path, "a") as f:
+                            f.write(f"# array.{array_submit.array_number}\n")
+                        try:
+                            invoke_submit(array_submit)
+                            _print(f"submitted array.{array_submit.array_number} with {len(array_submit.task_keys)} tasks")
+                        except SbatchRejected as e:
+                            _print(f"sbatch rejected array.{array_submit.array_number}, will retry next cycle:\n{e}")
             finally:
                 is_submitting = False
 
@@ -324,8 +329,7 @@ class LaunchLoop:
                     break
                 sleep(sleep_secs)
         finally:
-            for signum, handler in previous_handlers.items():
-                signal.signal(signum, handler)
+            signal.signal(signal.SIGTERM, previous_sigterm_handler)
 
         self._rename("complete")
         _print(f"loop {self.number()} complete, all its tasks are submitted")
