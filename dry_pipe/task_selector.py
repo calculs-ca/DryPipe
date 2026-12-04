@@ -589,9 +589,12 @@ class StopAfterStep:
 class TaskSelector:
 
     def __init__(
-        self, conditions=(), limit=None, mask=None, key_lists=None, generator_module=None, stop_after_step=None
+        self, conditions=(), limit=None, mask=None, key_lists=None, generator_module=None, stop_after_step=None,
+        source="generator"
     ):
+        """source: where the tasks come from, the first line of explain()"""
         key_lists = key_lists or KeyLists()
+        self.source = source
         self.mask = mask
         self.conditions = [
             Condition.parse(option, value, key_lists, generator_module) for option, value in conditions
@@ -601,7 +604,7 @@ class TaskSelector:
         self.counts = []
 
     @staticmethod
-    def from_args(parsed_args, pipeline_instance_dir, array_task_key=None, generator_module=None):
+    def from_args(parsed_args, pipeline_instance_dir, array_task_key=None, generator_module=None, source="generator"):
 
         def mask():
             mask_file = Path(pipeline_instance_dir, Mask.file_name)
@@ -615,7 +618,8 @@ class TaskSelector:
             mask(),
             KeyLists(pipeline_instance_dir, array_task_key),
             generator_module,
-            getattr(parsed_args, "stop_after_step", None)
+            getattr(parsed_args, "stop_after_step", None),
+            source
         )
 
     def stages(self):
@@ -645,7 +649,7 @@ class TaskSelector:
         def rows():
             previous = None
             for stage, count in self.counts:
-                columns = ["generator", ""] if stage is None else stage.explain()
+                columns = [self.source, ""] if stage is None else stage.explain()
                 removed = "" if previous is None else f"({count - previous})"
                 previous = count
                 yield [*columns, str(count), removed]

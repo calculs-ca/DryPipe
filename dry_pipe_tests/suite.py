@@ -17,7 +17,7 @@ from dry_pipe_tests import test_task_timers
 from dry_pipe_tests import test_step_metrics
 from dry_pipe_tests.cli_tests import CliArrayTests1, CliTestsPipelineWithSlurmArray, CliTestScenario2, CliArraySubmitRegenTests, \
     CliFuncFilterTests, CliArraySubmitLoopTests, CliArraySubmitMissingInputFilesTests, CliArraySubmitConfirmationTests, \
-    CliSummaryExcludedTests, CliGrepLogsTests
+    CliSummaryExcludedTests, CliFrozenTaskSetTests, CliGrepLogsTests
 from dry_pipe_tests.dsl_tests import TaskChangeTrackingTests
 from dry_pipe_tests.pipeline_tests_with_slurm_arrays import PipelineWithSlurmArray2StepsWith2Sbatch
 from dry_pipe_tests.pipeline_tests_with_slurm_mockup import all_low_level_tests_with_mockup_slurm
@@ -48,6 +48,7 @@ def local_array_tests():
         CliArraySubmitMissingInputFilesTests,
         CliArraySubmitConfirmationTests,
         CliSummaryExcludedTests,
+        CliFrozenTaskSetTests,
         CliGrepLogsTests,
         pipeline_tests_with_slurm_arrays.all_tests
     ]

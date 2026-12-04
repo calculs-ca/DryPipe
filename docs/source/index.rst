@@ -20,6 +20,7 @@ DryPipe
 
    ng/running-pipelines/selecting-tasks
    ng/running-pipelines/launch-groups
+   ng/running-pipelines/frozen-task-set
    ng/report
    ng/multi-cluster-pipeline-execution
    array-launch-loop

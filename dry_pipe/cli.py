@@ -31,7 +31,7 @@ from dry_pipe import PortablePopen, DryPipe, TaskConf
 from dry_pipe.array_launch_loop import LaunchLoop, LoopIsRunning, LoopLock, account_of_sbatch_options, count_queued_jobs
 from dry_pipe import cli_completion
 from dry_pipe.core_lib import CliUserError, func_from_mod_func, is_inside_slurm_job, create_instance_logger, critical_section
-from dry_pipe.frozen_dag_generator import FrozenDAGGenerator
+from dry_pipe.frozen_dag_generator import FrozenDAGGenerator, FrozenKeyList
 from dry_pipe.step_metrics import parse_duration_seconds
 from dry_pipe.task_classifier import TaskClassifier, TaskClassifyContext
 from dry_pipe.pipeline_instance import Monitor, PipelineInstance
@@ -350,6 +350,7 @@ class Cli:
         self._has_implicit_task_key = False
 
         self.task_process = None 
+        self.uses_frozen_keys = False
         self.array_task_manager = None
 
         self.test_mode = test_mode        
@@ -481,7 +482,59 @@ class Cli:
         if method is None:
             raise Exception(f"command {self.parsed_args.command} is not yet implemented")
 
+        frozen_keys_role = self._frozen_keys_role()
+
+        if frozen_keys_role == "needs-generator" and not self._unfreeze_or_ignore_frozen_keys():
+            return
+
+        if frozen_keys_role == "write" and not self._confirm_frozen_keys():
+            return
+
+        self.uses_frozen_keys = frozen_keys_role in ("read", "write")
+
         method()
+
+        if frozen_keys_role == "read":
+            self.output.flush()
+            self.feedback.warn(f"{self._frozen_keys_notice()} (delete it to run DAG generator instead)")
+
+    def _frozen_keys_role(self):
+        """
+        how the command treats <pid>/drypipe-frozen-keys.tsv when it exists: "read" and "write" commands use
+        its keys instead of running the generator, "needs-generator" commands can't, None: the file is ignored
+        """
+        roles = {
+            **dict.fromkeys(
+                ["status", "list", "list-keys", "summary", "array-summary", "tail-logs", "grep-logs", "status-db", "report"],
+                "read"
+            ),
+            **dict.fromkeys(["rewind", "set-state", "reset"], "write"),
+            **dict.fromkeys(["run", "prepare"], "needs-generator")
+        }
+        pid = getattr(self.parsed_args, "pipeline_instance_dir", None)
+        if pid is None or self._uses_fs_generator() or not FrozenKeyList.path_in(pid).exists():
+            return None
+        return roles.get(self.parsed_args.command)
+
+    def _frozen_keys_notice(self):
+        return f"tasks from frozen list {FrozenKeyList.path_in(self.parsed_args.pipeline_instance_dir)}"
+
+    def _confirm_frozen_keys(self):
+        self.feedback.info(f"{self._frozen_keys_notice()}, (delete it to run DAG generator instead)")
+        if self.parsed_args.yes or not sys.stdin.isatty():
+            return True
+        return self.feedback.confirm("continue ?")
+
+    def _unfreeze_or_ignore_frozen_keys(self):
+        """True when the command can run with the generator: the task set was unfrozen, or the frozen list ignored"""
+        notice = f"{self._frozen_keys_notice()}, {self.parsed_args.command} needs the DAG generator"
+        if not sys.stdin.isatty():
+            raise CliUserError(notice)
+        self.feedback.info(notice)
+        answer = self.feedback.ask("(u)nfreeze, (q)uit, (i)gnore the frozen list this time ? [q] ").lower()
+        if answer == "u":
+            self.unfreeze_task_set()
+        return answer in ("u", "i")
 
 
     def invoke_in_subprocess(self):
@@ -622,9 +675,7 @@ class Cli:
                 default=False
             )
 
-        def generator(parser):
-
-
+        def task_set(parser):
             parser.add_argument(
                 '--task-set',
                 help="""A rules file defining the task set: the tasks yielded by the generator that make up the pipeline instance.
@@ -647,7 +698,8 @@ class Cli:
                 env=self.env,
                 required=False
             )
-            
+
+        def generator_without_task_set(parser):
             return parser.add_argument(
                 '-g', '--generator',
                 help='<module>:<function> task generator function (a function that yields tasks, see "generator function"), can also be set with environment var DRYPIPE_PIPELINE_GENERATOR',
@@ -656,6 +708,10 @@ class Cli:
                 metavar="GENERATOR",
                 env=self.env
             )
+
+        def generator(parser):
+            task_set(parser)
+            return generator_without_task_set(parser)
 
         def generator_optional(parser):
             arg = generator(parser)
@@ -795,19 +851,27 @@ class Cli:
         def task_selection(parser):
             add_selection_options(parser)
 
+        def yes(parser):
+            parser.add_argument(
+                '--yes', '-y',
+                action='store_true',
+                default=False,
+                help="don't ask for confirmation, for commands"
+            )
+
         yield Command('run', pipeline_instance_dir, generator, until, restart_failed, reset_failed, sleep_schedule, metrics_options,
                       help="generate tasks and run the pipeline")
 
-        yield Command('rewind', pipeline_instance_dir, generator, at_step, task_selection,
+        yield Command('rewind', pipeline_instance_dir, generator_optional, at_step, yes, task_selection,
                       help="transition all selected tasks (see --where options) to step X specified by --at-step=X")
         
-        yield Command('set-state', pipeline_instance_dir, generator, state, task_selection,
+        yield Command('set-state', pipeline_instance_dir, generator_optional, state, yes, task_selection,
                       help="transition all selected tasks (see --where options) to state S specified by --state")        
 
-        yield Command('list-keys', pipeline_instance_dir, generator, task_selection,
+        yield Command('list-keys', pipeline_instance_dir, generator_optional, task_selection,
                       help="list keys in the pipeline instance that can possibly generated by the DAG")
 
-        yield Command('list', pipeline_instance_dir, generator, task_selection,
+        yield Command('list', pipeline_instance_dir, generator_optional, task_selection,
                       help="list keys, states, and step in the pipeline instance that can possibly generated by the DAG")
 
 
@@ -819,6 +883,14 @@ class Cli:
 
         yield Command('prepare', pipeline_instance_dir, generator, until, sleep_schedule, task_selection,
                       help="generate tasks, WITHOUT running the pipeline")
+
+        yield Command('freeze-task-set', pipeline_instance_dir, generator_without_task_set,
+                      help="when task generation is complete: saves the task keys in <pid>/drypipe-frozen-keys.tsv, "
+                           "status, list, list-keys, summary, array-summary, tail-logs, grep-logs, status-db, report, "
+                           "rewind, set-state and reset then use them instead of running the DAG generator")
+
+        yield Command('unfreeze-task-set', pipeline_instance_dir,
+                      help="deletes <pid>/drypipe-frozen-keys.tsv, nothing else")
 
         yield Command('service', pipeline_instances_dir, config_generator, sleep_schedule, log_conf, exit_on_parent_death,
                       help="run as service")
@@ -1020,14 +1092,6 @@ class Cli:
             )
 
 
-        def yes(parser):
-            parser.add_argument(
-                '--yes', '-y',
-                action='store_true',
-                default=False,
-                help="submit without asking for confirmation, for scripts"
-            )
-
         def loop(parser):
             parser.add_argument(
                 '--loop',
@@ -1104,9 +1168,9 @@ class Cli:
                       help="running and queued task counts of each submitted array job, followed "
                            "by summary (state and step counts) of the array task's children")
 
-        yield Command('reset', task_key_optional, generator, task_selection)
+        yield Command('reset', task_key_optional, generator_optional, yes, task_selection)
 
-        yield Command( 'grep-logs', pipeline_instance_dir, grep_expr, generator, task_selection, help="applies fgrep on out.log files of matching tasks")
+        yield Command( 'grep-logs', pipeline_instance_dir, grep_expr, generator_optional, task_selection, help="applies fgrep on out.log files of matching tasks")
 
         def tail_n(parser):
             parser.add_argument(
@@ -1116,7 +1180,7 @@ class Cli:
                 default=50,
             )
 
-        yield Command('tail-logs', tail_n, generator, pipeline_instance_dir, task_selection,
+        yield Command('tail-logs', tail_n, generator_optional, pipeline_instance_dir, task_selection,
                       help="applies tail on out.log files of matching tasks")
 
         def failures_dir(parser):
@@ -1418,7 +1482,27 @@ failures        writes one markdown file per (state, step) of the tasks, named <
         self._load_task_set()
         return FrozenDAGGenerator(self.parsed_args.pipeline_instance_dir, self._is_ignored)
 
-    def pipeline_instance_from_args(self):
+    def frozen_key_list_from_args(self):
+        self._load_task_set()
+        frozen_key_list = FrozenKeyList(self.parsed_args.pipeline_instance_dir, self._is_ignored)
+
+        def collect_ignored_keys_as_the_generator_path_does():
+            self.yielded_task_keys = set()
+            self.yielded_ignored_task_keys = set()
+            self.ignored_children_keys_by_array = {}
+            for key, array_key in frozen_key_list.keys_and_array_keys():
+                self.yielded_task_keys.add(key)
+                if self._is_ignored(key):
+                    self.yielded_ignored_task_keys.add(key)
+                    if array_key is not None:
+                        self.ignored_children_keys_by_array.setdefault(array_key, set()).add(key)
+
+        if self.task_set is not None:
+            collect_ignored_keys_as_the_generator_path_does()
+
+        return frozen_key_list
+
+    def pipeline_instance_from_args(self, with_task_set=True):
 
         generator_mod_func = self.parsed_args.generator
         if generator_mod_func is None:
@@ -1459,7 +1543,10 @@ failures        writes one markdown file per (state, step) of the tasks, named <
                 "or DRYPIPE_PIPELINE_INSTANCE_DIR environment variable must be set"
             )
 
-        self._load_task_set()
+        if with_task_set:
+            self._load_task_set()
+        else:
+            self.task_set_file, self.task_set = None, None
         if self.task_set is not None:
             # for reporting, ex: rsync summary
             self.yielded_task_keys = set()
@@ -1537,6 +1624,17 @@ failures        writes one markdown file per (state, step) of the tasks, named <
     def completion(self):
         print(cli_completion.BASH_SCRIPT, file=self.output, end="")
 
+
+    def freeze_task_set(self):
+        pipeline_instance = self.pipeline_instance_from_args(with_task_set=False)
+        count = FrozenKeyList.write(
+            self.parsed_args.pipeline_instance_dir,
+            (task for task, _ in pipeline_instance.iterate_key_state_steps())
+        )
+        self.feedback.done(f"{count} task keys saved in {FrozenKeyList.path_in(self.parsed_args.pipeline_instance_dir)}")
+
+    def unfreeze_task_set(self):
+        FrozenKeyList.path_in(self.parsed_args.pipeline_instance_dir).unlink(missing_ok=True)
 
     def prepare(self):
 
@@ -3269,7 +3367,8 @@ failures        writes one markdown file per (state, step) of the tasks, named <
             self.parsed_args,
             self.parsed_args.pipeline_instance_dir,
             getattr(self.parsed_args, "task_key", None),
-            generator_module()
+            generator_module(),
+            "generator (frozen)" if self.uses_frozen_keys else "generator"
         )
 
     def filter_tasks(self, key_universe=None):
@@ -3278,6 +3377,8 @@ failures        writes one markdown file per (state, step) of the tasks, named <
         def dag_from_args():
             if self._uses_fs_generator():
                 return self.frozen_dag_generator_from_args()
+            if self.uses_frozen_keys:
+                return self.frozen_key_list_from_args()
             pipeline_instance = self.pipeline_instance_from_args()
             pipeline_instance.prepare_instance_dir()
             return pipeline_instance
@@ -3585,7 +3686,8 @@ failures        writes one markdown file per (state, step) of the tasks, named <
         if self.parsed_args.pipeline_instance_dir is None:
             raise CliUsageError("--pipeline-instance-dir is required unless --empty-db is specified")
 
-        self.complain_if_no_generator("unless --empty-db is specified")
+        if not self.uses_frozen_keys:
+            self.complain_if_no_generator("unless --empty-db is specified")
 
         def iterate_key_state_steps():
             for key, state, step, _ in self.filter_key_state_step():

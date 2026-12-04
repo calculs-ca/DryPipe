@@ -605,6 +605,176 @@ class CliSummaryExcludedTests(BasePipelineTest):
         self.assertNotEqual(self._summary(d, 'summary')[0], "excluded")
 
 
+class CliFrozenTaskSetTests(BasePipelineTest):
+
+    generator = 'dry_pipe_tests.cli_tests:simple_array_pipeline'
+
+    def test_run_pipeline(self):
+        pass
+
+    def _frozen_instance(self, task_set_rules=None):
+        d = TestSandboxDir(self)
+        test_cli(self, 'prepare', f'--pipeline-instance-dir={d.sandbox_dir}', f'--generator={self.generator}')
+        if task_set_rules is not None:
+            Path(d.sandbox_dir, "drypipe-task-set.rules").write_text(task_set_rules)
+        test_cli(self, 'freeze-task-set', f'--pipeline-instance-dir={d.sandbox_dir}', f'--generator={self.generator}')
+        return d
+
+    def _invoke(self, *args, stdin=None):
+        """(stdout, stderr) of the command, stdin is not a terminal unless given one"""
+        c = create_cli(self, *args)
+        c.output = io.StringIO()
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with unittest.mock.patch.object(sys, "stdin", stdin or io.StringIO()), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            c.invoke()
+        return c.output.getvalue() + stdout.getvalue(), stderr.getvalue()
+
+    def _status(self, d, *args):
+        return self._invoke('status', f'--pipeline-instance-dir={d.sandbox_dir}', *args)[0]
+
+    def test_freeze_saves_all_keys_with_the_array_of_children(self):
+        d = self._frozen_instance(task_set_rules="- t02\n")
+        lines = Path(d.sandbox_dir, "drypipe-frozen-keys.tsv").read_text().splitlines()
+        self.assertEqual(lines, [*(f"t{i:02d}\tap" for i in range(1, 12)), "ap"])
+
+    def test_frozen_status_is_the_generator_status_without_generator(self):
+        d = self._frozen_instance()
+        self.assertEqual(self._status(d), self._status(d, f'--generator={self.generator}', '--task-set=@ALL'))
+
+    def test_frozen_status_shows_current_states(self):
+        d = self._frozen_instance()
+        self._invoke('set-state', f'--pipeline-instance-dir={d.sandbox_dir}', '--state=completed', '--where-key=t03')
+        self.assertIn("t03\tcompleted", self._status(d))
+
+    def test_frozen_summary_counts_excluded_tasks(self):
+        d = self._frozen_instance()
+        Path(d.sandbox_dir, "drypipe-task-set.rules").write_text("- t02\n- t05\n- t07\n")
+        out, _ = self._invoke('summary', f'--pipeline-instance-dir={d.sandbox_dir}')
+        self.assertEqual(out.splitlines()[-1].split(), ["excluded", "3"])
+
+    def test_frozen_array_summary_counts_excluded_children(self):
+        d = self._frozen_instance()
+        Path(d.sandbox_dir, "drypipe-task-set.rules").write_text("- t02\n- t05\n")
+        out, _ = self._invoke('array-summary', f'--pipeline-instance-dir={d.sandbox_dir}', '--task-key=ap')
+        self.assertEqual(out.splitlines()[-1].split(), ["excluded", "2"])
+
+    def test_read_commands_give_the_generator_output(self):
+        d = TestSandboxDir(self)
+        pid = f'--pipeline-instance-dir={d.sandbox_dir}'
+        test_cli(self, 'prepare', pid, f'--generator={self.generator}')
+        Path(d.sandbox_dir, "drypipe-task-set.rules").write_text("- t02\n")
+        self._invoke('set-state', pid, f'--generator={self.generator}', '--state=failed', '--where-key=t05')
+        Path(d.sandbox_dir, ".drypipe", "t05", "out.log").write_text("java.lang.OutOfMemoryError: Java heap space\n")
+        failures_dir = Path(d.sandbox_dir, "failures")
+
+        # (command, has output): the tasks have no logs except t05, and never ran, so some commands output nothing
+        read_commands = [
+            (['status'], True),
+            (['list'], True),
+            (['list-keys'], True),
+            (['summary'], True),
+            (['array-summary', '--task-key=ap'], True),
+            (['status', '--where-state=failed'], True),
+            (['status-db', '--tsv'], True),
+            (['report', 'failures', f'--dir={failures_dir}'], True),
+            (['report', 'times'], False),
+            (['report', 'resource-usage'], True),
+            (['tail-logs', '--where-state=waiting'], False),
+            (['grep-logs', '--grep-expr=x'], False)
+        ]
+
+        def output_and_written_files(*args):
+            """stdout, followed by the files written by status-db --tsv and report failures, deleted once read"""
+            out, err = self._invoke(*args)
+            written_files = sorted([*Path(d.sandbox_dir, ".drypipe").glob("*.tsv"), *failures_dir.glob("*")])
+            written = "".join(f"\n{f.name}:\n{f.read_text()}" for f in written_files)
+            for f in written_files:
+                f.unlink()
+            return out + written, err
+
+        generator_outputs = [
+            output_and_written_files(*command, pid, f'--generator={self.generator}')[0] for command, _ in read_commands
+        ]
+        test_cli(self, 'freeze-task-set', pid, f'--generator={self.generator}')
+
+        for (command, has_output), generator_output in zip(read_commands, generator_outputs):
+            with self.subTest(command=command):
+                out, err = output_and_written_files(*command, pid)
+                self.assertEqual(out != "", has_output)
+                self.assertEqual(out, generator_output)
+                self.assertIn("warning: tasks from frozen list", err)
+
+    def test_rewind_and_reset_change_frozen_tasks(self):
+        d = self._frozen_instance()
+        pid = f'--pipeline-instance-dir={d.sandbox_dir}'
+        self._invoke('set-state', pid, '--state=failed', '--where-key=t03,t04')
+
+        _, err = self._invoke('rewind', pid, '--at-step=0', '--where-key=t03')
+        self.assertIn("tasks from frozen list", err)
+        self.assertIn("t03\tready\t0", self._status(d))
+
+        _, err = self._invoke('reset', pid, '--where-key=t04')
+        self.assertIn("tasks from frozen list", err)
+        self.assertFalse(Path(d.sandbox_dir, ".drypipe", "t04").exists())
+        self.assertIn("t04\twaiting", self._status(d))
+
+    def test_selection_explanation_says_frozen(self):
+        d = self._frozen_instance()
+        _, err = self._invoke('status', f'--pipeline-instance-dir={d.sandbox_dir}', '--where-key=t03')
+        self.assertTrue(err.splitlines()[0].startswith("generator (frozen)"), err)
+
+    def test_read_command_warns_after_its_output(self):
+        d = self._frozen_instance()
+        _, err = self._invoke('list-keys', f'--pipeline-instance-dir={d.sandbox_dir}')
+        frozen_keys = Path(d.sandbox_dir, "drypipe-frozen-keys.tsv")
+        self.assertEqual(
+            err.splitlines()[-1],
+            f"warning: tasks from frozen list {frozen_keys} (delete it to run DAG generator instead)"
+        )
+
+    def test_write_command_asks_to_continue(self):
+        d = self._frozen_instance()
+        set_state = ['set-state', f'--pipeline-instance-dir={d.sandbox_dir}', '--state=completed', '--where-key=t03']
+        _, err = self._invoke(*set_state, stdin=TerminalStdin("n\n"))
+        self.assertIn("continue ?", err)
+        self.assertIn("t03\twaiting", self._status(d))
+        self._invoke(*set_state, '--yes', stdin=TerminalStdin(""))
+        self.assertIn("t03\tcompleted", self._status(d))
+
+    def test_run_fails_without_a_terminal(self):
+        d = self._frozen_instance()
+        with self.assertRaisesRegex(CliUserError, "drypipe-frozen-keys.tsv, run needs the DAG generator"):
+            self._invoke('run', f'--pipeline-instance-dir={d.sandbox_dir}', f'--generator={self.generator}')
+
+    def _prepare_answering(self, answer):
+        d = self._frozen_instance()
+        _, err = self._invoke(
+            'prepare', f'--pipeline-instance-dir={d.sandbox_dir}', f'--generator={self.generator}',
+            stdin=TerminalStdin(answer)
+        )
+        self.assertIn("(u)nfreeze, (q)uit, (i)gnore the frozen list this time ? [q]", err)
+        return Path(d.sandbox_dir, "drypipe-frozen-keys.tsv").exists()
+
+    def test_prepare_unfreeze(self):
+        self.assertFalse(self._prepare_answering("u\n"))
+
+    def test_prepare_ignore_keeps_the_frozen_keys(self):
+        self.assertTrue(self._prepare_answering("i\n"))
+
+    def test_unfreeze_deletes_the_frozen_keys(self):
+        d = self._frozen_instance()
+        test_cli(self, 'unfreeze-task-set', f'--pipeline-instance-dir={d.sandbox_dir}')
+        self.assertFalse(Path(d.sandbox_dir, "drypipe-frozen-keys.tsv").exists())
+        with self.assertRaisesRegex(CliUsageError, "--generator is required"):
+            self._status(d)
+
+
+class TerminalStdin(io.StringIO):
+    def isatty(self):
+        return True
+
+
 class CliArraySubmitConfirmationTests(BasePipelineTest):
 
     generator = 'dry_pipe_tests.cli_tests:simple_array_pipeline'
