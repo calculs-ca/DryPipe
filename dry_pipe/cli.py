@@ -2686,7 +2686,10 @@ failures        writes one markdown file per (state, step) of the tasks, named <
             out_log = Path(self.parsed_args.pipeline_instance_dir, ".drypipe", key, "out.log").absolute()
             if out_log.exists():
                 cmd = ["grep", "-F", self.parsed_args.grep_expr, str(out_log)]
-                subprocess.check_call(cmd)
+                # grep exits with 1 when the log has no match
+                returncode = subprocess.run(cmd).returncode
+                if returncode > 1:
+                    raise subprocess.CalledProcessError(returncode, cmd)
 
 
     def rsync_push(self):

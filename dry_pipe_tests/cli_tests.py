@@ -548,6 +548,30 @@ class CliArraySubmitFilterFromTests(BasePipelineTest):
         self.assertEqual(completed_children, ['t02', 't05'])
 
 
+class CliGrepLogsTests(BasePipelineTest):
+
+    generator = 'dry_pipe_tests.cli_tests:simple_array_pipeline'
+
+    def test_run_pipeline(self):
+        pass
+
+    def test_logs_without_match_are_skipped(self):
+        d = TestSandboxDir(self)
+        test_cli(self, 'prepare', f'--pipeline-instance-dir={d.sandbox_dir}', f'--generator={self.generator}')
+        Path(d.sandbox_dir, ".drypipe", "t01", "out.log").write_text("nothing here\n")
+        Path(d.sandbox_dir, ".drypipe", "t02", "out.log").write_text("java.lang.OutOfMemoryError\n")
+
+        # grep writes to the process' stdout, not to Cli.output
+        grep_logs = subprocess.run(
+            [sys.executable, "-m", "dry_pipe.cli", "grep-logs", f"--pipeline-instance-dir={d.sandbox_dir}",
+             f"--generator={self.generator}", "--grep-expr=OutOfMemoryError"],
+            capture_output=True, text=True, env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}
+        )
+
+        self.assertEqual(grep_logs.returncode, 0, grep_logs.stderr)
+        self.assertEqual(grep_logs.stdout, "java.lang.OutOfMemoryError\n")
+
+
 class CliSummaryExcludedTests(BasePipelineTest):
 
     generator = 'dry_pipe_tests.cli_tests:simple_array_pipeline'
