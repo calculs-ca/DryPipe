@@ -55,6 +55,10 @@ class CliCompletionTests(unittest.TestCase):
             self.completed("drypipe rsync-push --drypipe-files "), ["all ", "logs ", "none ", "state "]
         )
 
+    def test_report_kinds(self):
+        self.assertEqual(self.completed("drypipe report "), ["failures ", "resource-usage ", "times "])
+        self.assertIn("--sort ", self.completed("drypipe report resource-usage --"))
+
     def test_key_list_files_keep_the_at_sign(self):
         self.assertEqual(
             self.completed("drypipe status --where-key k*,@"),

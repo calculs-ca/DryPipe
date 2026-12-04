@@ -18,7 +18,7 @@ of keys, whatever wrote it: a DryPipe command, a script, or you.
 | `--where-key=@FILE`        | all commands that select tasks | selects the tasks of the file, `@F1,@F2` for a union, `@FILE[:100]` for a slice |
 | `+ @FILE`, `- @FILE`       | rules of a `--task-set` file | adds or removes the tasks of the file from the task set |
 
-`--where-key` also reads the markdown files written by `analyze-logs`, see `cli analyze-logs --help`,
+`--where-key` also reads the markdown files written by `report failures`, see `drypipe report --help`,
 and array submissions as `@array.3` or `@array.last`, see [Selecting tasks](ng/running-pipelines/selecting-tasks.md).
 
 ## Files that are key lists

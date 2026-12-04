@@ -83,6 +83,14 @@ cleanup: 0 errors, failures: 0
 """
         self.assertEqual(self.signature(log), "FATAL: disk full on <path>")
 
+    def test_metrics_lines_are_not_error_lines(self):
+        log = """
+Exception: input missing
+#>drypipe:step-sample step=1 at=2026-10-03T17:40:00-04:00 elapsed=60 cpu_time=900.0 mem=1 max_rss=2 processes=2
+#>drypipe:step-metrics step=1 at=2026-10-03T17:41:00-04:00 cpu_time=999.0 max_rss=2 cpus=1 exit_code=1 hostname=n1
+"""
+        self.assertEqual(self.signature(log), "Exception: input missing")
+
     def test_no_error_line_uses_last_meaningful_line(self):
         log = """
 Fri Jul 03 00:22:24 EDT 2026 Saving probabilities.
@@ -192,7 +200,30 @@ class RuntimeMetricsTests(unittest.TestCase):
             self.assertEqual(metrics.elapsed_by_step, {0: 2.0, 1: 7.25})
             self.assertIsNone(metrics.max_rss)
 
+    def test_step_metrics_of_the_last_attempts(self):
+        # samples, and lines not after the logger's prefix (user output) are ignored
+        with tempfile.TemporaryDirectory() as d:
+            drypipe_log = Path(d, "drypipe.log")
+            drypipe_log.write_text(
+                "2026-10-03 17:39:49-0400 - INFO - #>drypipe:step-metrics step=0 at=2026-10-03T17:39:49-04:00 cpu_time=100.0 max_rss=1024 cpus=4 exit_code=0 hostname=n1\n"
+                "2026-10-03 17:39:49-0400 - INFO - #>drypipe:step-metrics step=1 at=2026-10-03T17:39:49-04:00 cpu_time=50.0 max_rss=9999 cpus=4 exit_code=-9 hostname=n1\n"
+                "2026-10-03 17:40:00-0400 - INFO - #>drypipe:step-sample step=1 at=2026-10-03T17:40:00-04:00 elapsed=60 cpu_time=900.0 mem=1 max_rss=99999 processes=2\n"
+                "#>drypipe:step-metrics step=1 at=2026-10-03T17:41:00-04:00 cpu_time=999.0 max_rss=99999\n"
+                "2026-10-03 17:45:00-0400 - INFO - restarted\n"
+                "2026-10-03 17:45:09-0400 - INFO - #>drypipe:step-metrics step=1 at=2026-10-03T17:45:09-04:00 cpu_time=20.5 max_rss=2048 cpus=8 exit_code=0 hostname=n2 unknown=x\n"
+            )
+            metrics = RuntimeMetrics(drypipe_log)
+
+            self.assertEqual(metrics.cpu_time, 120.5)
+            self.assertEqual(metrics.max_rss, 2048)
+            self.assertEqual(metrics.cpus, 8)
+            self.assertEqual(metrics.exit_code, 0)
+            self.assertEqual(metrics.hostname, "n2")
+
     def test_no_drypipe_log(self):
         metrics = RuntimeMetrics(Path("/nonexistent/drypipe.log"))
         self.assertIsNone(metrics.elapsed)
         self.assertIsNone(metrics.elapsed_by_step)
+        self.assertIsNone(metrics.cpu_time)
+        self.assertIsNone(metrics.max_rss)
+        self.assertIsNone(metrics.exit_code)

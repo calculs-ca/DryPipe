@@ -56,7 +56,7 @@ class PipelineWithVariablePassing(BasePipelineTest):
         self.assertEqual(int(consume_and_produce_a_var.outputs.result), 2468)
 
         lines = Cli.invoke_and_iterate_lines(
-            "times",
+            "report", "times",
             f"-pid={self.pipeline_instance_dir}",
             f"--generator={self.generator}"
         )

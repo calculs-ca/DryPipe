@@ -5,7 +5,9 @@ import logging
 import os
 import shutil
 import shlex
+import contextlib
 import signal
+import socket
 import subprocess
 import sys
 import tarfile
@@ -20,10 +22,16 @@ from dry_pipe import TaskConf, RemotePipelineSpecs, AutoRestartManager
 from dry_pipe.core_lib import UpstreamTasksNotCompleted, PortablePopen, func_from_mod_func, invoke_rsync, \
     FileCreationDefaultModes, expandvars_from_dict, TimeLogger, step_banner
 
+from dry_pipe.step_metrics import DEFAULT_LOG_METRICS_EVERY, StepSampler, metrics_line, \
+    parse_duration_seconds
 from dry_pipe.task import TaskOutput, TaskInputs, TaskOutputs, TaskInput
 from dry_pipe.env_overrides import encode_env_overrides, decode_env_overrides
 
 APPTAINER_COMMAND = "apptainer"
+
+
+def _first_not_none(*values):
+    return next(v for v in values if v is not None)
 
 
 module_logger = logging.getLogger(__name__)
@@ -168,7 +176,9 @@ class TaskProcess:
             tasks_per_job=None,
             packed_array_index=None,
             stop_after_step=None,
-            env_overrides=None
+            env_overrides=None,
+            log_metrics_every=None,
+            metrics_in_out_log=None
 
     ):
 
@@ -185,6 +195,11 @@ class TaskProcess:
             self.env_overrides = decode_env_overrides(os.environ.get("DRYPIPE_ENV_OVERRIDES", ""))
         else:
             self.env_overrides = env_overrides
+        # the metrics options of the cli, or found in the env of a slurm job, they override the task conf
+        self.log_metrics_every = log_metrics_every or os.environ.get("DRYPIPE_LOG_METRICS_EVERY")
+        if metrics_in_out_log is None and "DRYPIPE_METRICS_IN_OUT_LOG" in os.environ:
+            metrics_in_out_log = os.environ["DRYPIPE_METRICS_IN_OUT_LOG"] == "True"
+        self.metrics_in_out_log = metrics_in_out_log
 
         self.cli_tail_logger = cli_tail_logger
 
@@ -877,7 +892,7 @@ class TaskProcess:
             with open(env['__err_log'], 'a') as err:
                 with PortablePopen(cmd, stdout=out, stderr=err, env=sub_process_env) as p:
                     try:
-                        p.wait()
+                        self._wait_for_step_process(p.popen)
                         if p.popen.returncode != 0:
                             self.task_logger.info(f"python_call process returned {p.popen.returncode}, {self.timed_out_or_killed_signal_received}, {self._thread_id()}")
                             has_failed = True
@@ -891,6 +906,69 @@ class TaskProcess:
                             self.has_transitioned_to_failed = True
         if has_failed:
             raise TaskFailedException()
+
+    def metrics_options_job_env(self):
+        if self.log_metrics_every is not None:
+            yield f"DRYPIPE_LOG_METRICS_EVERY={self.log_metrics_every}"
+        if self.metrics_in_out_log is not None:
+            yield f"DRYPIPE_METRICS_IN_OUT_LOG={self.metrics_in_out_log}"
+
+    def _log_metrics_line(self, line):
+        self.task_logger.info(line)
+        metrics_in_out_log = _first_not_none(
+            self.metrics_in_out_log, getattr(self.task_conf, "metrics_in_out_log", None), False
+        )
+        if metrics_in_out_log:
+            # the leading newline starts the line on its own, even when the step's output has no trailing newline
+            with open(os.path.join(self.control_dir, "out.log"), mode="a") as out:
+                out.write(f"\n{line}\n")
+
+    def _step_sampler(self, pid):
+        """samples the step every --log-metrics-every, a sampler that can't start is logged, never raised"""
+        try:
+            log_metrics_every = _first_not_none(
+                self.log_metrics_every, getattr(self.task_conf, "log_metrics_every", None), DEFAULT_LOG_METRICS_EVERY
+            )
+            interval_seconds = parse_duration_seconds(log_metrics_every)
+            if interval_seconds == 0:
+                return contextlib.nullcontext()
+            return StepSampler(
+                interval_seconds, self.running_step_number, pid, self._log_metrics_line, self.task_logger
+            )
+        except Exception as ex:
+            self.task_logger.exception(ex)
+            return contextlib.nullcontext()
+
+    def _wait_for_step_process(self, popen):
+        """
+        popen.wait(), plus a step-metrics line: os.wait4 gives the resource usage of the step's process
+        and of the descendants it waited on, see dry_pipe/step_metrics.py
+        """
+        with self._step_sampler(popen.pid):
+            try:
+                _, status, usage = os.wait4(popen.pid, 0)
+            except ChildProcessError:
+                # already reaped, its usage is lost
+                popen.wait()
+                return
+
+        popen.returncode = os.waitstatus_to_exitcode(status)
+
+        def log_step_metrics():
+            metrics = {
+                "cpu_time": round(usage.ru_utime + usage.ru_stime, 2),
+                "max_rss": usage.ru_maxrss * 1024,
+                "cpus": len(os.sched_getaffinity(0)),
+                "exit_code": popen.returncode,
+                "hostname": socket.gethostname()
+            }
+            self._log_metrics_line(metrics_line("step-metrics", self.running_step_number, metrics))
+
+        # metrics are a by-product, they never fail a step
+        try:
+            log_step_metrics()
+        except Exception as ex:
+            self.task_logger.exception(ex)
 
     def _terminate_descendants(self):
 
@@ -1247,7 +1325,8 @@ class TaskProcess:
         try:
 
             with PortablePopen(cmd, env={** os.environ, ** env}) as p:
-                p.wait_and_raise_if_non_zero()
+                self._wait_for_step_process(p.popen)
+                p.raise_if_non_zero()
                 if has_var_outputs:
                     out = p.stdout_as_string()
                     step_output_vars = json.loads(out)
@@ -1471,6 +1550,7 @@ class TaskProcess:
 
                 call = step_invocation["call"]
 
+                self.running_step_number = i
                 self.step_timer = self.create_time_logger(f"STEP-{i}", self.task_logger.info)
                 with self.step_timer:
                     description = step_invocation["module_function"] if call == "python" else step_invocation.get("script")
@@ -1537,6 +1617,7 @@ class TaskProcess:
                 yield f"DRYPIPE_STOP_AFTER_STEP={self.stop_after_step}"
             if len(self.env_overrides) > 0:
                 yield f"DRYPIPE_ENV_OVERRIDES={encode_env_overrides(self.env_overrides)}"
+            yield from self.metrics_options_job_env()
 
         yield "--export={0}".format(",".join(job_env()))
         yield "--signal=B:USR1@50"

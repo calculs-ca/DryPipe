@@ -11,6 +11,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from dry_pipe.core_lib import PortablePopen, exec_remote, invoke_rsync
+from dry_pipe.step_metrics import parse_duration_seconds
 
 from dry_pipe.task import Task, TaskStep, TaskInput, TaskOutput, FileSet, TaggedFile
 from dry_pipe.state_file_tracker import StateFileTracker
@@ -669,6 +670,10 @@ class TaskConf:
       }
       special value None means that the absence of the log file is sufficient reason for restart
 
+    :param log_metrics_every: ex: "10m", the interval of the step-sample lines, default "30m", "0" disables them
+    :param metrics_in_out_log: True: metrics lines are also written to out.log
+      both are defaults, the cli options --log-metrics-every and --metrics-in-out-log override them
+
     """
 
     @staticmethod
@@ -700,7 +705,9 @@ class TaskConf:
             auto_restart_condition_regexp_per_log_file=None,
             downstream_resets=(),
             use_squeue=False,
-            external_files_root=None
+            external_files_root=None,
+            log_metrics_every=None,
+            metrics_in_out_log=None
     ):
 
         self.is_slurm_parent = False
@@ -757,6 +764,11 @@ class TaskConf:
         self.auto_restart_condition_regexp_per_log_file = auto_restart_condition_regexp_per_log_file
         self.downstream_resets = downstream_resets
         self.use_squeue = use_squeue
+        # defaults of the cli options --log-metrics-every and --metrics-in-out-log, that override them
+        if log_metrics_every is not None:
+            parse_duration_seconds(log_metrics_every)
+        self.log_metrics_every = log_metrics_every
+        self.metrics_in_out_log = metrics_in_out_log
 
         if extra_env is not None:
             if not isinstance(extra_env, dict):

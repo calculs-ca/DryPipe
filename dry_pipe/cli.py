@@ -32,13 +32,14 @@ from dry_pipe.array_launch_loop import LaunchLoop, LoopIsRunning, LoopLock, acco
 from dry_pipe import cli_completion
 from dry_pipe.core_lib import CliUserError, func_from_mod_func, is_inside_slurm_job, create_instance_logger, critical_section
 from dry_pipe.frozen_dag_generator import FrozenDAGGenerator
+from dry_pipe.step_metrics import parse_duration_seconds
 from dry_pipe.task_classifier import TaskClassifier, TaskClassifyContext
 from dry_pipe.pipeline_instance import Monitor, PipelineInstance
 from dry_pipe.task_process import TaskPackExchausted, TaskProcess, TaskFailedException, resolve_inputs_outputs
 from dry_pipe.slurm_array_task import SlurmArrayParentTask
 from dry_pipe.slurm_arrays import SbatchRejected
 from dry_pipe.slurm_codes import SlurmJobStateCodes
-from dry_pipe.reports import timers_for_tasks
+from dry_pipe.reports import timers_for_tasks, step_records_for_tasks, write_resources_report, RESOURCES_SORT_COLUMNS
 from dry_pipe.state_machine import StateFileTracker
 from dry_pipe.env_overrides import InvalidEnv, parse_env_option
 from dry_pipe import feedback
@@ -572,6 +573,30 @@ class Cli:
                 required=False
             )
 
+        def metrics_options(parser):
+
+            def duration(value):
+                try:
+                    parse_duration_seconds(value)
+                except ValueError as e:
+                    raise argparse.ArgumentTypeError(str(e))
+                return value
+
+            parser.add_argument(
+                '--log-metrics-every',
+                type=duration,
+                default=None,
+                metavar='DURATION',
+                help="interval of the step-sample lines (cpu, memory) logged while a step runs, "
+                     "ex: 90s, 10m, 2h, 0 disables them, default: the task conf's, or 30m"
+            )
+            parser.add_argument(
+                '--metrics-in-out-log',
+                action=argparse.BooleanOptionalAction,
+                default=None,
+                help="also write the metrics lines to out.log, default: the task conf's, or no"
+            )
+
         def from_remote(parser):
             parser.add_argument("--from-remote", dest="from_remote", action="store_true")
 
@@ -757,7 +782,10 @@ class Cli:
         class Command:
             def __init__(self, name, *args, **kwargs):
                 self.name = name
-                sub_parser = _s.add_parser(name, help=kwargs.get("help"), description=kwargs.get("help"))
+                sub_parser = _s.add_parser(
+                    name, help=kwargs.get("help"), description=kwargs.get("description", kwargs.get("help")),
+                    formatter_class=kwargs.get("formatter_class", argparse.HelpFormatter)
+                )
                 for a in args:
                     try:
                         a(sub_parser)
@@ -767,7 +795,7 @@ class Cli:
         def task_selection(parser):
             add_selection_options(parser)
 
-        yield Command('run', pipeline_instance_dir, generator, until, restart_failed, reset_failed, sleep_schedule,
+        yield Command('run', pipeline_instance_dir, generator, until, restart_failed, reset_failed, sleep_schedule, metrics_options,
                       help="generate tasks and run the pipeline")
 
         yield Command('rewind', pipeline_instance_dir, generator, at_step, task_selection,
@@ -819,7 +847,7 @@ class Cli:
                 "--lean",
                 help='produces smaller database (or tsv) by storing out.log and drypipe.log of only non completed tasks, the last step of out.log '
                      '(its banner and at most its last 1000 lines), and of drypipe.log (at most its last 100 lines). '
-                     'WARNING: the logs of completed tasks are not read, the classifier (see --log-classifier) sees them as missing, '
+                     'WARNING: the logs of completed tasks are not read (except for the task_step_metrics table), the classifier (see --log-classifier) sees them as missing, '
                      'the default classifier gives them the signature "<no out.log>". '
                      'A --log-classifier can change what is read and stored, see reads_logs, extract_out_log and '
                      'extract_drypipe_log in dry_pipe/task_classifier.py',
@@ -843,7 +871,7 @@ class Cli:
                 --generator module. The function receives the default TaskClassifier and returns a classifier:
                 the default with its regex lists augmented, or a replacement, ex:
                 "def my_classifier(c): c.error_words.append(r'stopped unexpectedly'); return c"
-                A signature of None leaves the task out of analyze-logs, and is null in status-db.
+                A signature of None leaves the task out of report failures, and is null in status-db.
                 Can also be set with environment var DRYPIPE_LOG_CLASSIFIER.
                 '''
             )
@@ -875,6 +903,21 @@ class Cli:
                     log_signature text
                 );
 
+                create table task_step_metrics (
+                    instance_name text,
+                    key text,
+                    step int,
+                    started text,
+                    ended text,
+                    elapsed real,
+                    cpus int,
+                    cpu_time real,
+                    cpu_eff real,
+                    max_rss int,
+                    exit_code int,
+                    hostname text
+                );
+
                 create table instance_status (
                     instance_name text,
                     state text,
@@ -886,7 +929,10 @@ class Cli:
 
                 (key, state, step) is what would be returned by the "status" command.
 
-                log_signature is the error signature of out.log, as computed by analyze-logs, see --log-classifier
+                log_signature is the error signature of out.log, as computed by report failures, see --log-classifier
+
+                task_step_metrics has a row per step of the tasks of task_status, as reported by the resources command:
+                started and ended in ISO 8601, elapsed and cpu_time in seconds, max_rss in bytes
 
                 The instance_status table has a single row
 
@@ -903,8 +949,8 @@ class Cli:
                 instance_status.error = the stack dump of the fail
 
 
-                if --tsv is specified, two tsv files (in the .drypipe folder) are created instead of an sqlite3 database:
-                task_status.tsv instance_status.tsv
+                if --tsv is specified, three tsv files (in the .drypipe folder) are created instead of an sqlite3 database:
+                task_status.tsv task_step_metrics.tsv instance_status.tsv
                 The files are formatted such that if they can be inserted (via sqlite3 tsv bulk insertion) in the tables.
                 
                 The --tsv option allows aggregating multiple pipeline instances in a single sqlite database.
@@ -914,17 +960,6 @@ class Cli:
         #yield Command('restart-failed-array-tasks', task_key, include_pre_launch, wait,
         #              help="restart failed array tasks, of specified array task")
 
-        def include_steps(parser):
-            parser.add_argument(
-                '--include-steps',
-                help='include time for all steps',
-                action='store_true',
-                default=False
-            )
-
-        yield Command('times', task_key_optional, include_steps, generator_optional, task_selection,
-                      help="execute time for all tasks, or for the tasks selected by the --where options")
-        
         def stop_after_step(parser):
             parser.add_argument(
                 "--stop-after-step",
@@ -942,10 +977,10 @@ class Cli:
 
         yield Command('run-from-slurm-packed-job', task_key, stop_after_step)
 
-        yield Command('task', task_key, wait, tail, by_runner, from_remote, ssh_remote_dest, regen, generator_optional, at_step, reset,
+        yield Command('task', task_key, wait, tail, by_runner, from_remote, ssh_remote_dest, regen, generator_optional, at_step, reset, metrics_options,
                       help="run specified task, or restarts it if in failed state (see restart command)")
 
-        yield Command('restart', task_key, at_step, reset, wait, tail, from_remote, regen,
+        yield Command('restart', task_key, at_step, reset, wait, tail, from_remote, regen, metrics_options,
                       help="restart specified task --task-key, at last unsuccessful step. WARNING: if task is completed, will restart from first step")
 
         yield Command('instance-info', help="dumps basic information about the pipeline instance")
@@ -959,10 +994,10 @@ class Cli:
         yield Command('upload-drypipe-for-remote-instance', task_key)
         yield Command('upload-task-inputs', task_key)
 
-        yield Command('sbatch', task_key_optional, wait, regen, generator_optional, sbatch_options, env_overrides, reset, at_step, stop_after_step, task_selection,
+        yield Command('sbatch', task_key_optional, wait, regen, generator_optional, sbatch_options, env_overrides, reset, at_step, stop_after_step, metrics_options, task_selection,
                       help="launch task (specified by --task-key, or selected by the --where options) with sbatch")
 
-        yield Command('sbatch-gen', task_key, regen, generator_optional, sbatch_options, env_overrides, reset, stop_after_step,
+        yield Command('sbatch-gen', task_key, regen, generator_optional, sbatch_options, env_overrides, reset, stop_after_step, metrics_options,
                       help="print sbatch command for launching task, without invoking it")
 
         yield Command('dump-env', task_key, help="dump all environment variables of specified task")
@@ -1041,14 +1076,14 @@ class Cli:
 
         yield Command('array-submit',
                       task_key, regen, generator_optional, tail, wait, include_all_incompleted_tasks,
-                      sbatch_options, env_overrides, reset, tasks_per_job, slurm_max_jobs, stop_after_step, yes, loop, loop_options,
+                      sbatch_options, env_overrides, reset, tasks_per_job, slurm_max_jobs, stop_after_step, metrics_options, yes, loop, loop_options,
                       task_selection,
                       help="submit array, after a confirmation (see --yes)")
 
         yield Command('loop-status', task_key, generator_optional,
                       help="the unfinished launch loop of the array, then asks whether to quit or continue it")
         yield Command('loop-continue', task_key, generator_optional, yes, loop_options,
-                      sbatch_options, env_overrides, tasks_per_job, slurm_max_jobs, stop_after_step,
+                      sbatch_options, env_overrides, tasks_per_job, slurm_max_jobs, stop_after_step, metrics_options,
                       help="resume the unfinished launch loop of the array, with its saved options, "
                            "the options given override the saved ones, --sbatch-options are merged with the saved ones")
         yield Command('loop-quit', task_key,
@@ -1084,7 +1119,7 @@ class Cli:
         yield Command('tail-logs', tail_n, generator, pipeline_instance_dir, task_selection,
                       help="applies tail on out.log files of matching tasks")
 
-        def analyze_logs_dir(parser):
+        def failures_dir(parser):
             parser.add_argument(
                 '--dir',
                 type=str,
@@ -1105,21 +1140,78 @@ class Cli:
                 '--all-tasks',
                 action='store_true',
                 default=False,
-                help="by default, only tasks that ended without completing are analyzed, as if --where-state unhealthy "
-                     "was given (failed, timed-out, killed, crashed). --all-tasks analyzes all the selected tasks"
+                help="by default, only tasks that ended without completing are reported, as if --where-state unhealthy "
+                     "was given (failed, timed-out, killed, crashed). --all-tasks reports all the selected tasks"
             )
 
-        yield Command('analyze-logs', generator_optional, fs_generator, pipeline_instance_dir, analyze_logs_dir, log_classifier, full, all_tasks, task_selection,
-                      help="writes one markdown file per (state, step) of matching tasks, named <state>.<step>-<N>.md "
-                           "where N is the number of tasks in the file (ex: failed.3-12.md), <state>-<N>.md "
-                           "when the task has no step. Only tasks that ended without completing are analyzed, as if "
-                           "--where-state unhealthy was given, other --where options narrow the selection further, see --all-tasks. Each file starts with a table that groups its tasks by error "
-                           "signature, followed by the last step of each task's out.log. The signature of a task is its last "
-                           "error line in the last step of out.log, with variable parts (paths, numbers, quoted strings, etc) masked, "
-                           "see dry_pipe/task_classifier.py and --log-classifier")
+        def include_steps(parser):
+            parser.add_argument(
+                '--include-steps',
+                help='include time for all steps',
+                action='store_true',
+                default=False
+            )
+
+        def resource_usage_sort(parser):
+            parser.add_argument(
+                "--sort",
+                choices=RESOURCES_SORT_COLUMNS,
+                metavar="COLUMN",
+                default=None,
+                help=f"sort the steps by COLUMN, one of: {', '.join(RESOURCES_SORT_COLUMNS)}. "
+                     "started and ended ascending, the others descending, by default steps are sorted by key and step"
+            )
+
+        def resource_usage_tsv(parser):
+            parser.add_argument(
+                "--tsv",
+                action="store_true",
+                help="tab separated values with a header, raw values: ISO times, seconds and bytes, no summary"
+            )
+
+        def report_options(parser):
+            options_by_kind = {
+                "times": [include_steps],
+                "resource-usage": [resource_usage_sort, resource_usage_tsv],
+                "failures": [failures_dir, log_classifier, full, all_tasks]
+            }
+            pipeline_instance_dir(parser)
+            generator_optional(parser)
+            fs_generator(parser)
+            parser.add_argument("kind", choices=list(options_by_kind), metavar="KIND", help=f"one of: {', '.join(options_by_kind)}")
+            for kind, options_of_kind in options_by_kind.items():
+                group = parser.add_argument_group(f"options of report {kind}")
+                for add_option in options_of_kind:
+                    add_option(group)
+            task_selection(parser)
+
+        yield Command(
+            'report', report_options, formatter_class=argparse.RawDescriptionHelpFormatter,
+            help="reports on tasks: times, resource-usage, failures, see report --help", description="""\
+reports on all tasks, or on the tasks selected by the --where options, KIND is one of:
+
+times           elapsed time of each task, tab separated: TASK, key, hh:mm:ss, seconds.
+                With --include-steps, a STEP-<n> line per step precedes its task's line
+
+resource-usage  cpu and memory used by each step of each task, to tune slurm's --cpus-per-task and --mem.
+                cpu_eff is cpu_time / (elapsed * cpus), max_rss is the peak memory of the largest process
+                of the step. When more than one task is selected, the median and max of each step follow.
+                A step that ran more than once is reported for its last attempt. A value not logged is
+                shown as "-", ex: the end of a step whose job was killed. started and ended are as in
+                out.log and drypipe.log
+
+failures        writes one markdown file per (state, step) of the tasks, named <state>.<step>-<N>.md where
+                N is the number of tasks in the file (ex: failed.3-12.md), <state>-<N>.md when the task
+                has no step. Only tasks that ended without completing are reported, as if --where-state
+                unhealthy was given, other --where options narrow the selection further, see --all-tasks.
+                Each file starts with a table that groups its tasks by error signature, followed by the
+                last step of each task's out.log. The signature of a task is its last error line in the
+                last step of out.log, with variable parts (paths, numbers, quoted strings, etc) masked, see
+                dry_pipe/task_classifier.py and --log-classifier. The files are key lists, see extract-keys
+""")
 
         def analysis_file(parser):
-            parser.add_argument('analysis_file', help="a markdown file written by analyze-logs")
+            parser.add_argument('analysis_file', help="a markdown file written by report failures")
 
         def dest(parser):
             parser.add_argument(
@@ -1130,7 +1222,7 @@ class Cli:
             )
 
         yield Command('extract-keys', analysis_file, dest,
-                      help="lists the error signatures of a file written by analyze-logs, asks which ones to select "
+                      help="lists the error signatures of a file written by report failures, asks which ones to select "
                            "(ex: 1,3), and outputs the keys of the tasks having a selected signature. The keys can be "
                            "used as a key list, ex: array-submit --where-key @keys.txt")
 
@@ -1420,7 +1512,8 @@ class Cli:
                 until_patterns=self.parsed_args.until,
                 restart_failed=self.parsed_args.restart_failed,
                 reset_failed=self.parsed_args.reset_failed,
-                sleep_schedule=self.parsed_args.sleep_schedule
+                sleep_schedule=self.parsed_args.sleep_schedule,
+                **self.metrics_options_of_args()
             )
             return pipeline_instance
 
@@ -1602,6 +1695,13 @@ class Cli:
             original_options, self.parsed_args.sbatch_options.strip().split(" ")
         )
 
+    def metrics_options_of_args(self):
+        """the TaskProcess arguments of --log-metrics-every and --metrics-in-out-log"""
+        return dict(
+            log_metrics_every=self.parsed_args.log_metrics_every,
+            metrics_in_out_log=self.parsed_args.metrics_in_out_log
+        )
+
     def env_overrides_of_option(self):
         if self.parsed_args.env_overrides is None:
             return {}
@@ -1650,7 +1750,8 @@ class Cli:
             for_dry_run=self.parsed_args.dry_run,
             tasks_per_job=self.parsed_args.tasks_per_job,
             stop_after_step=self.parsed_args.stop_after_step,
-            env_overrides=self.env_overrides_of_option()
+            env_overrides=self.env_overrides_of_option(),
+            **self.metrics_options_of_args()
         )        
 
         if not self.task_process.is_slurm_array_parent():
@@ -1804,7 +1905,8 @@ class Cli:
 
     def _apply_option_lines_of_key_lists(self):
         """
-        the '# --sbatch-options=...', '# --env=...', '# --stop-after-step=...' and '# --tasks-per-job=...' lines
+        the '# --sbatch-options=...', '# --env=...', '# --stop-after-step=...', '# --tasks-per-job=...' and
+        '# --log-metrics-every=...' lines
         of a --where-key key list apply as if given on the command line
         """
         key_lists = KeyLists()
@@ -1830,8 +1932,9 @@ class Cli:
             key_list, value = given[0]
             try:
                 typed_value = option_type(value)
-            except ValueError:
-                raise CliUsageError(f"@{key_list}: {option} must be an integer, got {value!r}")
+            except ValueError as e:
+                problem = f"must be an integer, got {value!r}" if option_type is int else str(e)
+                raise CliUsageError(f"@{key_list}: {option} {problem}")
             self.feedback.context(f"{option}={value!r} from @{key_list}")
             setattr(self.parsed_args, dest, typed_value)
 
@@ -1842,6 +1945,11 @@ class Cli:
             getattr(self.parsed_args, "stop_after_step_is_explicit", False), int
         )
         apply("--tasks-per-job", "tasks_per_job", self.parsed_args.tasks_per_job is not None, int)
+        def duration(value):
+            parse_duration_seconds(value)
+            return value
+
+        apply("--log-metrics-every", "log_metrics_every", self.parsed_args.log_metrics_every is not None, duration)
 
     def _saved_loop_options(self):
         """the options saved in the loop file, {option: (dest, type)}, the selection is saved as the loop's keys"""
@@ -1855,6 +1963,7 @@ class Cli:
             "--env": ("env_overrides", str),
             "--tasks-per-job": ("tasks_per_job", int),
             "--stop-after-step": ("stop_after_step", int),
+            "--log-metrics-every": ("log_metrics_every", str),
             "--slurm-max-jobs": ("slurm_max_jobs", int)
         }
 
@@ -2272,7 +2381,8 @@ class Cli:
             self.task_process = TaskProcess(
                 control_dir, wait_for_completion=self._wait(), no_logger=True,
                 stop_after_step=self.parsed_args.stop_after_step,
-                env_overrides=self.env_overrides_of_option()
+                env_overrides=self.env_overrides_of_option(),
+                **self.metrics_options_of_args()
             )
 
             if self.parsed_args.at_step is not None:
@@ -2297,7 +2407,8 @@ class Cli:
         self._maybe_regen_task()
         self.task_process = TaskProcess(
             self._control_dir(), stop_after_step=self.parsed_args.stop_after_step,
-            env_overrides=self.env_overrides_of_option()
+            env_overrides=self.env_overrides_of_option(),
+            **self.metrics_options_of_args()
         )
         print(shlex.join(self.task_process.sbatch_cmd_lines(self.sbatch_options_overrider_func_if_option_exists())), file=self.output)
 
@@ -2535,26 +2646,40 @@ class Cli:
             print(f"{task_key}/{state}", file=self.output)
 
 
-    def times(self):
+    def report(self):
+        options_of_kind = {
+            "times": ["include_steps"],
+            "resource-usage": ["sort", "tsv"],
+            "failures": ["dir", "log_classifier", "full", "all_tasks"]
+        }
+        kind = self.parsed_args.kind
+        report_parser = self.subparsers.choices["report"]
+        for other_kind, dests in options_of_kind.items():
+            for dest in dests:
+                if other_kind != kind and getattr(self.parsed_args, dest) != report_parser.get_default(dest):
+                    raise CliUsageError(f"--{dest.replace('_', '-')} is an option of report {other_kind}, not of report {kind}")
 
-        # --task-key restricts the universe the --where options
-        # are applied to, so that this command selects tasks the same way status, summary,
-        # tail-logs, etc do
-        if self.parsed_args.task_key is not None:
-            key_universe = {self.parsed_args.task_key}
-        else:
-            key_universe = None
+        {"times": self.report_times, "resource-usage": self.report_resource_usage, "failures": self.report_failures}[kind]()
 
-        task_keys = (
-            key for key, _, _, _ in self.filter_key_state_step(key_universe)
-        )
-
+    def report_times(self):
+        task_keys = (key for key, _, _, _ in self.filter_key_state_step())
         for task_key, timer_label, hms, s in timers_for_tasks(
             self.parsed_args.pipeline_instance_dir,
             task_keys,
             include_steps=self.parsed_args.include_steps,
         ):
             print(f"{timer_label}\t{task_key}\t{hms}\t{s}", file=self.output)
+
+    def report_resource_usage(self):
+        write_resources_report(
+            step_records_for_tasks(
+                self.parsed_args.pipeline_instance_dir,
+                ((key, state) for key, state, _, _ in self.filter_key_state_step())
+            ),
+            self.output,
+            self.parsed_args.sort,
+            self.parsed_args.tsv
+        )
 
     def grep_logs(self):
         for key, state, step, sf in self.filter_key_state_step():
@@ -2921,7 +3046,7 @@ class Cli:
                 print("", file=file)                
 
 
-    def analyze_logs(self):
+    def report_failures(self):
 
         def state_step(key_state_step_sf):
             _, state, step, _ = key_state_step_sf
@@ -3287,7 +3412,8 @@ class Cli:
             tail=self._tail(),
             tail_all=self.parsed_args.tail_all,
             cli_tail_logger=cli_tail_logger,
-            for_dry_run=self.parsed_args.dry_run
+            for_dry_run=self.parsed_args.dry_run,
+            **self.metrics_options_of_args()
         )
 
         if self.parsed_args.reset:
@@ -3318,7 +3444,8 @@ class Cli:
             self._control_dir(),
             wait_for_completion=self._wait() or self._tail(),
             use_remote_drypipe_log=self.parsed_args.from_remote,
-            tail=self._tail()
+            tail=self._tail(),
+            **self.metrics_options_of_args()
         )
 
         task_process.reset_restart_accounting()

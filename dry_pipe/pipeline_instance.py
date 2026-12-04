@@ -12,6 +12,7 @@ from pathlib import Path
 
 from dry_pipe.core_lib import TimeLogger, current_stack_as_string, create_instance_logger
 from dry_pipe.state_file import StateFile
+from dry_pipe.step_metrics import step_records_in_log, STEP_RECORD_FIELDS
 from dry_pipe.state_machine import StateMachine, AllRunnableTasksCompletedOrInError
 from dry_pipe.state_file_tracker import StateFileTracker
 from dry_pipe.task_process import TaskProcess
@@ -75,15 +76,19 @@ class PipelineInstance:
     def run_sync(self, until_patterns=None, run_tasks_in_process=True, filters=(), sleep_schedule=None):
         self._run(until_patterns, run_tasks_in_process, True, sleep_schedule, filters=filters)
 
-    def run(self, until_patterns=None, restart_failed=False, reset_failed=False, sleep_schedule=None):
+    def run(
+        self, until_patterns=None, restart_failed=False, reset_failed=False, sleep_schedule=None,
+        log_metrics_every=None, metrics_in_out_log=None
+    ):
         self._run(
             until_patterns, False, False,
-            sleep_schedule, restart_failed, reset_failed
+            sleep_schedule, restart_failed, reset_failed,
+            log_metrics_every=log_metrics_every, metrics_in_out_log=metrics_in_out_log
         )
 
     def _run(
         self, until_patterns, run_tasks_in_process, run_tasks_sync, sleep_schedule,
-        restart_failed=False, reset_failed=False, filters=()
+        restart_failed=False, reset_failed=False, filters=(), log_metrics_every=None, metrics_in_out_log=None
     ):
 
         if sleep_schedule is None:
@@ -116,7 +121,8 @@ class PipelineInstance:
                         wait_for_completion = run_tasks_sync
                         tp = TaskProcess(
                             control_dir, as_subprocess=as_subprocess,
-                            wait_for_completion=wait_for_completion, no_logger=as_subprocess
+                            wait_for_completion=wait_for_completion, no_logger=as_subprocess,
+                            log_metrics_every=log_metrics_every, metrics_in_out_log=metrics_in_out_log
                         )
 
                         def r():
@@ -287,6 +293,8 @@ class PipelineInstance:
             instance_name = os.path.basename(os.path.abspath(pipeline_instance_dir))
         
         task_rows = []
+        # small, kept in memory while task_rows is consumed by the insertion of task_status rows
+        step_metrics_rows = []
         instance_state = None
         error = None
 
@@ -304,6 +312,7 @@ class PipelineInstance:
                 try:
                     for key, state, step in iterate_key_state_steps():
                         drypipe_log, out_log, signature = logs_and_signature(key, state, step)
+                        step_metrics_rows.extend(step_metrics_rows_of(key))
                         yield instance_name, key, state, step, without_nul(drypipe_log), without_nul(out_log), signature
                     instance_state = "ok"
                 except Exception:
@@ -311,6 +320,16 @@ class PipelineInstance:
                     error = traceback.format_exc()
 
             task_rows = gen_task_rows()
+
+        def step_metrics_rows_of(key):
+            # read even when --lean leaves out the logs of the task
+            drypipe_log_file = drypipe_dir.joinpath(key, "drypipe.log")
+            if not drypipe_log_file.exists():
+                return []
+            return [
+                (instance_name, key, *(record[field] for field in STEP_RECORD_FIELDS))
+                for record in step_records_in_log(drypipe_log_file)
+            ]
 
         # instance_state and error are known only once task_rows has been consumed
         def instance_rows():
@@ -328,6 +347,8 @@ class PipelineInstance:
             # a failed digest has no task rows, the ones written before the failure are dropped
             if instance_state == "digest failed":
                 write_tsv("task_status.tsv", [])
+                step_metrics_rows.clear()
+            write_tsv("task_step_metrics.tsv", step_metrics_rows)
             write_tsv("instance_status.tsv", instance_rows())
             return
 
@@ -336,6 +357,8 @@ class PipelineInstance:
             # a failed digest has no task rows, the ones inserted before the failure are dropped
             if instance_state == "digest failed":
                 conn.execute("delete from task_status")
+            else:
+                conn.executemany("insert into task_step_metrics values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", step_metrics_rows)
             conn.executemany("insert into instance_status values (?, ?, ?)", instance_rows())
 
         conn.close()
@@ -359,6 +382,22 @@ class PipelineInstance:
                 )
             """)
             conn.execute("""
+                create table task_step_metrics (
+                    instance_name text,
+                    key text,
+                    step int,
+                    started text,
+                    ended text,
+                    elapsed real,
+                    cpus int,
+                    cpu_time real,
+                    cpu_eff real,
+                    max_rss int,
+                    exit_code int,
+                    hostname text
+                )
+            """)
+            conn.execute("""
                 create table instance_status (
                     instance_name text,
                     state text,
@@ -369,6 +408,7 @@ class PipelineInstance:
             conn.execute("create index task_status_state on task_status (state)")
             conn.execute("create index task_status_key on task_status (key)")
             conn.execute("create index task_status_instance_name_key on task_status (instance_name, key)")
+            conn.execute("create index task_step_metrics_instance_name_key on task_step_metrics (instance_name, key)")
 
         return conn
 

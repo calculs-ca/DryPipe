@@ -14,6 +14,7 @@ from dry_pipe_tests import test_feedback
 from dry_pipe_tests import test_cli_completion
 from dry_pipe_tests import test_reports
 from dry_pipe_tests import test_task_timers
+from dry_pipe_tests import test_step_metrics
 from dry_pipe_tests.cli_tests import CliArrayTests1, CliTestsPipelineWithSlurmArray, CliTestScenario2, CliArraySubmitRegenTests, \
     CliFuncFilterTests, CliArraySubmitLoopTests, CliArraySubmitMissingInputFilesTests, CliArraySubmitConfirmationTests, \
     CliSummaryExcludedTests
@@ -119,7 +120,8 @@ def low_level_tests():
         test_feedback.all_tests,
         test_cli_completion.all_tests,
         test_reports.all_tests,
-        test_task_timers.all_tests
+        test_task_timers.all_tests,
+        test_step_metrics.all_tests
     ]
 
 def all_local_tests():

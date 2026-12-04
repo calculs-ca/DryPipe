@@ -1687,7 +1687,7 @@ class CliStatusDbTests(BasePipelineTest):
                 self, 'status-db', f'--pipeline-instance-dir={pid}', f'--generator={self.generator}',
                 '--tsv', '--where-key=t01'
             )
-            for table in ["task_status", "instance_status"]:
+            for table in ["task_status", "task_step_metrics", "instance_status"]:
                 subprocess.run(
                     ["sqlite3", db_file, ".mode tabs", f".import {pid.joinpath('.drypipe', f'{table}.tsv')} {table}"],
                     check=True
@@ -2006,6 +2006,53 @@ class CliSbatchOptionsOverrideTests(BasePipelineTest):
         with self.assertRaises(CliUsageError):
             self._array_submit_dry_run(d, "# --stop-after-step=zero\nc1\n")
 
+    def test_log_metrics_every_of_key_list(self):
+        d = TestSandboxDir(self)
+        self._prepare(d)
+
+        cmd = self._array_submit_dry_run_command(d, "# --log-metrics-every=5m\nc1\nc2\n")
+
+        self.assertIn("DRYPIPE_LOG_METRICS_EVERY=5m", self.exported_vars(cmd))
+
+    def test_log_metrics_every_of_key_list_and_of_command_line(self):
+        d = TestSandboxDir(self)
+        self._prepare(d)
+
+        with self.assertRaises(CliUsageError):
+            self._array_submit_dry_run(d, "# --log-metrics-every=5m\nc1\n", '--log-metrics-every=10m')
+
+    def test_log_metrics_every_of_key_list_is_a_duration(self):
+        d = TestSandboxDir(self)
+        self._prepare(d)
+
+        with self.assertRaises(CliUsageError):
+            self._array_submit_dry_run(d, "# --log-metrics-every=often\nc1\n")
+
+    def test_metrics_options_of_command_line_are_exported(self):
+        d = TestSandboxDir(self)
+        self._prepare(d)
+
+        cmd = self._array_submit_dry_run_command(d, "c1\n", '--log-metrics-every=90s', '--metrics-in-out-log')
+
+        self.assertIn("DRYPIPE_LOG_METRICS_EVERY=90s", self.exported_vars(cmd))
+        self.assertIn("DRYPIPE_METRICS_IN_OUT_LOG=True", self.exported_vars(cmd))
+
+    def test_metrics_options_not_given_are_not_exported(self):
+        d = TestSandboxDir(self)
+        self._prepare(d)
+
+        exported = self.exported_vars(self._array_submit_dry_run_command(d, "c1\n"))
+
+        self.assertFalse(any(v.startswith("DRYPIPE_LOG_METRICS_EVERY=") for v in exported))
+        self.assertFalse(any(v.startswith("DRYPIPE_METRICS_IN_OUT_LOG=") for v in exported))
+
+    def test_invalid_log_metrics_every_of_command_line(self):
+        d = TestSandboxDir(self)
+        self._prepare(d)
+
+        with self.assertRaises(SystemExit):
+            self._sbatch_gen(d, '--log-metrics-every=often')
+
     def test_tasks_per_job_of_key_list(self):
         d = TestSandboxDir(self)
         self._prepare(d)
@@ -2300,7 +2347,7 @@ class CliTaskClassifierTests(BasePipelineTest):
 
         def analyze_logs():
             test_cli(
-                self, 'analyze-logs', f'--pipeline-instance-dir={pid}', f'--generator={self.generator}',
+                self, 'report', 'failures', f'--pipeline-instance-dir={pid}', f'--generator={self.generator}',
                 '--all-tasks', f'--dir={analysis_dir}', '--log-classifier=classifier_of_missing_outputs'
             )
             return sorted(f.name for f in analysis_dir.iterdir())
@@ -2352,7 +2399,7 @@ class CliAnalyzeLogsTests(BasePipelineTest):
         analysis_dir = Path(d.sandbox_dir, "analysis")
         if dag_args is None:
             dag_args = [f'--generator={self.generator}']
-        test_cli(self, 'analyze-logs', pid, *dag_args, '--where-key=t0[1-8]', f'--dir={analysis_dir}', *extra_args)
+        test_cli(self, 'report', 'failures', pid, *dag_args, '--where-key=t0[1-8]', f'--dir={analysis_dir}', *extra_args)
 
         return analysis_dir
 
@@ -2476,7 +2523,7 @@ class CliAnalyzeLogsTests(BasePipelineTest):
         Path(pid, "drypipe-task-set.rules").write_text("- t04\n- t05\n")
         analysis_dir = Path(pid, "analysis-without-ignored")
 
-        test_cli(self, 'analyze-logs', f'--pipeline-instance-dir={pid}', '--fs-generator', f'--dir={analysis_dir}')
+        test_cli(self, 'report', 'failures', f'--pipeline-instance-dir={pid}', '--fs-generator', f'--dir={analysis_dir}')
 
         self.assertEqual(sorted(f.name for f in analysis_dir.iterdir()), ['failed.2-3.md', 'timed-out.1-1.md'])
 
@@ -2500,7 +2547,7 @@ class CliAnalyzeLogsTests(BasePipelineTest):
         d.delete_sandbox()
 
         with self.assertRaisesRegex(Exception, "has no task in .drypipe/"):
-            test_cli(self, 'analyze-logs', f'--pipeline-instance-dir={d.sandbox_dir}', '--fs-generator',
+            test_cli(self, 'report', 'failures', f'--pipeline-instance-dir={d.sandbox_dir}', '--fs-generator',
                      f'--dir={Path(d.sandbox_dir, "analysis")}')
 
     def test_generator_or_fs_generator_is_required(self):

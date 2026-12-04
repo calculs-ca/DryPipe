@@ -26,12 +26,12 @@ class InvalidSelection(CliUserError):
 
 
 class NotAnAnalyzeLogsFile(CliUserError):
-    explainer = "Expected a markdown file written by 'drypipe analyze-logs'"
+    explainer = "Expected a markdown file written by 'drypipe report failures'"
 
 
 def _signatures_of_analysis_file(path, lines):
     """
-    (task count, signature cell) of each row of the error signatures table of an analyze-logs file,
+    (task count, signature cell) of each row of the error signatures table of a report failures file,
     in signature number order, raises when the table is malformed
     """
     separator_of_header = {
@@ -41,18 +41,18 @@ def _signatures_of_analysis_file(path, lines):
 
     header_index = next((i for i, line in enumerate(lines) if line in separator_of_header), None)
     if header_index is None:
-        raise NotAnAnalyzeLogsFile(f"{path}: not an analyze-logs file, it has no error signatures table")
+        raise NotAnAnalyzeLogsFile(f"{path}: not a report failures file, it has no error signatures table")
 
     separator = separator_of_header[lines[header_index]]
     if lines[header_index + 1:header_index + 2] != [separator]:
-        raise NotAnAnalyzeLogsFile(f"{path}:{header_index + 2}: not an analyze-logs file, expected {separator}")
+        raise NotAnAnalyzeLogsFile(f"{path}:{header_index + 2}: not a report failures file, expected {separator}")
 
     rows = itertools.takewhile(lambda l: l.startswith("|"), lines[header_index + 2:])
     for number, row in enumerate(rows, start=1):
         cells = re.fullmatch(rf"\| {number} \| (\d+) \| (`.*`) \|(?: [^|]* \|)?", row)
         if cells is None:
             raise NotAnAnalyzeLogsFile(
-                f"{path}:{header_index + 2 + number}: not an analyze-logs file, "
+                f"{path}:{header_index + 2 + number}: not a report failures file, "
                 f"expected | {number} | <task count> | `<signature>` |"
             )
         yield int(cells.group(1)), cells.group(2)
@@ -60,7 +60,7 @@ def _signatures_of_analysis_file(path, lines):
 
 def _keys_and_signature_numbers_of_analysis_file(path, lines):
     """
-    from the "### i. <key> (signature <n>)" headings of an analyze-logs file, skipping the fenced tails,
+    from the "### i. <key> (signature <n>)" headings of a report failures file, skipping the fenced tails,
     raises when a heading is malformed
     """
     fence = None
@@ -74,7 +74,7 @@ def _keys_and_signature_numbers_of_analysis_file(path, lines):
             heading = re.fullmatch(r"### \d+\. (\S+) \(signature (\d+)\)", line)
             if heading is None:
                 raise NotAnAnalyzeLogsFile(
-                    f"{path}:{line_number}: not an analyze-logs file, expected ### <i>. <task-key> (signature <n>)"
+                    f"{path}:{line_number}: not a report failures file, expected ### <i>. <task-key> (signature <n>)"
                 )
             yield heading.group(1), int(heading.group(2))
 
@@ -140,7 +140,7 @@ def add_selection_options(parser):
     group = parser.add_argument_group(
         "task selection",
         "each option adds one 'and' condition, commas inside a value mean 'or', "
-        "@LIST is a key list: a tsv file, an analyze-logs report (failed.3-42.md:1,2), "
+        "@LIST is a key list: a tsv file, a report failures file (failed.3-42.md:1,2), "
         "or an array submission (array.3, array.last), optionally sliced: @keys.tsv[:100]"
     )
     for option, metavar, help in [
@@ -199,7 +199,7 @@ class KeyLists:
     the @ key lists of a --where expression, without their '@':
 
         to-retry.tsv[:100]           the first 100 keys of a key file, the first column of a tsv
-        failed.3-434.md:2,4[:10]     the first 10 tasks of signatures 2 and 4 of an analyze-logs report
+        failed.3-434.md:2,4[:10]     the first 10 tasks of signatures 2 and 4 of a report failures file
         array.9, array.last          the keys of a submission of the array task
 
     relative paths are relative to base_dir
@@ -312,10 +312,10 @@ class KeyLists:
             ]
 
     def log_report(self, path, signatures=None):
-        """the keys of an analyze-logs report, of the signature numbers given as '2,4', or of all"""
+        """the keys of a report failures file, of the signature numbers given as '2,4', or of all"""
         file = self.base_dir / path
         if not file.exists():
-            raise InvalidSelection(f"analyze-logs report {file} does not exist")
+            raise InvalidSelection(f"report failures file {file} does not exist")
         lines = file.read_text().splitlines()
         # parsing the signatures table validates the report, even when all its keys are selected
         signature_count = len(list(_signatures_of_analysis_file(file, lines)))
@@ -385,7 +385,7 @@ def _in_or_equals(variable, values, negated):
 
 
 def _items_of_where_key(value):
-    """the comma separated items, an analyze-logs report's signature numbers stay with it: @failed.3-423.md:1,3"""
+    """the comma separated items, a report failures file's signature numbers stay with it: @failed.3-423.md:1,3"""
     items = []
     for part in value.split(","):
         if len(items) > 0 and part[:1].isdigit() and ".md:" in items[-1]:

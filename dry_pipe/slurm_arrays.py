@@ -557,6 +557,7 @@ class ArrayTaskManager:
                     yield f"DRYPIPE_STOP_AFTER_STEP={self.task_process.stop_after_step}"
                 if len(self.task_process.env_overrides) > 0:
                     yield f"DRYPIPE_ENV_OVERRIDES={encode_env_overrides(self.task_process.env_overrides)}"
+                yield from self.task_process.metrics_options_job_env()
 
             yield "--export={0}".format(",".join(gen_env()))
 

@@ -38,7 +38,7 @@ A python boolean expression, with variables `key`, `state` and `step`:
 
 `@` followed by a key list is the set of keys of that list:
 
-    --where "key in @failed.3-423.md:2,3"         tasks of signatures 2 and 3 of an analyze-logs report
+    --where "key in @failed.3-423.md:2,3"         tasks of signatures 2 and 3 of a report failures file
     --where "key in @failed.3-423.md"             all tasks of the report
     --where "key in @to-retry.tsv"                a tsv file, the first column is the task key
     --where "key in @array.9"                     tasks of submission array.9 of the array task given by `-k`
@@ -48,7 +48,7 @@ Array submissions are as listed by `array-summary`.
 A relative path is relative to the current directory.
 
 A key list can be sliced like a python list, in the order of its lines,
-or for an analyze-logs report, in the order of its tasks:
+or for a `report failures` file, in the order of its tasks:
 
     --where "key in @to-retry.tsv[:100]"          the first 100 keys
     --where "key in @to-retry.tsv[100:]"          all keys after the first 100
@@ -100,7 +100,7 @@ and state groups are expanded in place:
 
 An unknown state is an error.
 
-Ex: rerun the tasks of signature 2 of an analyze-logs report, unless they completed since:
+Ex: rerun the tasks of signature 2 of a `report failures` file, unless they completed since:
 
     --where-key @failed.3-423.md:2 --where-state-not completed
 
@@ -214,7 +214,7 @@ Ex: mask the tasks in high-ram.tsv, except those in tests.tsv:
 `<file>` is either:
 
 + a tsv file, the first column is the task key, other columns are ignored
-+ a report written by `analyze-logs`, optionally followed by signature numbers: `failed.3-423.md:2,3`
++ a file written by `report failures`, optionally followed by signature numbers: `failed.3-423.md:2,3`
 
 A relative path is relative to the directory of the mask file.
 

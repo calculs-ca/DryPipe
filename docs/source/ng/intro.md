@@ -18,7 +18,7 @@ DryPipe runs them, locally or on Slurm, and tracks the state of each one.
 + diverse programs: tasks call bash or python functions, DryPipe assumes nothing about tools or file formats
 + long debug cycles: a failed task restarts at the step that failed,
   and any subset of tasks can be rerun without touching the others
-+ many failures, few causes: `analyze-logs` groups failed tasks by cause (error signature),
++ many failures, few causes: `report failures` groups failed tasks by cause (error signature),
   each group can be selected and rerun on its own
 + gets out of the way: tasks are plain directories and human editable json files, no opaque state/database, minimal lock-in, see {ref}`section_out_of_the_way`
 

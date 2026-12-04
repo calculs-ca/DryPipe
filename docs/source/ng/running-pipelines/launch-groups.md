@@ -79,6 +79,6 @@ The `--time` of `--sbatch-options` is per task, the time limit of a job is N tim
 Launch groups are plain text, an AI agent can write them. A typical workflow:
 
 1. submit the tasks
-2. ask an agent to read the summaries of `analyze-logs`, and propose launch groups, with the slurm options and env vars each one needs
+2. ask an agent to read the summaries of `report failures`, and propose launch groups, with the slurm options and env vars each one needs
 3. review the files, submit them
 4. repeat with the tasks that still fail

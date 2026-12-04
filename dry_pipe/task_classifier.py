@@ -7,6 +7,7 @@ from pathlib import Path
 from dry_pipe import TaskConf
 from dry_pipe.core_lib import is_step_banner, read_out_log_last_step, read_drypipe_log_last_step
 from dry_pipe.reports import parse_timers_in_log
+from dry_pipe.step_metrics import step_records_in_log, is_metrics_line
 from dry_pipe.task_process import resolve_inputs_outputs
 
 module_logger = logging.getLogger(__name__)
@@ -122,7 +123,7 @@ class TaskClassifier:
         if out_log is None:
             return "<no out.log>"
 
-        lines = [l for l in out_log.splitlines() if l.strip() and not is_step_banner(l)]
+        lines = [l for l in out_log.splitlines() if l.strip() and not is_step_banner(l) and not is_metrics_line(l)]
 
         error_line = next((l for l in reversed(lines) if self.is_error_line(l)), None)
         if error_line is not None:
@@ -239,17 +240,46 @@ class LazyAttributes:
 class RuntimeMetrics:
     """
     read from drypipe.log at the first access, an unavailable metric is None.
-    Only elapsed times are recorded today, see todo/task-runtime-metrics-recording.md
+    see todo/task-runtime-metrics-recording.md
     """
-
-    cpu_time = None
-    max_rss = None
-    cpus = None
-    exit_code = None
-    hostname = None
 
     def __init__(self, drypipe_log_file):
         self._drypipe_log_file = drypipe_log_file
+
+    @functools.cached_property
+    def _metrics_by_step(self):
+        if not Path(self._drypipe_log_file).exists():
+            return {}
+        return {record["step"]: record for record in step_records_in_log(self._drypipe_log_file)}
+
+    def _of_all_steps(self, metric):
+        return [metrics[metric] for metrics in self._metrics_by_step.values() if metrics[metric] is not None]
+
+    def _of_last_step(self, metric):
+        if not self._metrics_by_step:
+            return None
+        return self._metrics_by_step[max(self._metrics_by_step)].get(metric)
+
+    @property
+    def cpu_time(self):
+        cpu_times = self._of_all_steps("cpu_time")
+        return sum(cpu_times) if cpu_times else None
+
+    @property
+    def max_rss(self):
+        return max(self._of_all_steps("max_rss"), default=None)
+
+    @property
+    def cpus(self):
+        return self._of_last_step("cpus")
+
+    @property
+    def exit_code(self):
+        return self._of_last_step("exit_code")
+
+    @property
+    def hostname(self):
+        return self._of_last_step("hostname")
 
     @functools.cached_property
     def _seconds_by_timer(self):

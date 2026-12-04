@@ -44,7 +44,7 @@ Env vars carry paths and small values, the data itself stays in files.
 
 ### Failures are routine
 
-% EDITOR NOTE: analyze-logs, selections, rerun one error signature
+% EDITOR NOTE: report failures, selections, rerun one error signature
 
 ## DryPipe is probably not for you if
 

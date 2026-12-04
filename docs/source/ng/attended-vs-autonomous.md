@@ -21,7 +21,7 @@ for a few tasks that run once, a bash loop is faster to write than a DryPipe pip
 ## Attended pipelines
 
 Every pipeline starts attended: submit a subset of tasks, read the failures, fix, resubmit.
-DryPipe's tools for this are selections, `array-submit`, `analyze-logs`, `rewind` and masks.
+DryPipe's tools for this are selections, `array-submit`, `report failures`, `rewind` and masks.
 
 Some pipelines stay attended, and don't need to become autonomous:
 
