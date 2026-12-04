@@ -851,6 +851,14 @@ class Cli:
         def task_selection(parser):
             add_selection_options(parser)
 
+        def show_all_arrays(parser):
+            parser.add_argument(
+                '--show-all',
+                action='store_true',
+                default=False,
+                help="also show the arrays that slurm no longer knows (inactive)"
+            )
+
         def yes(parser):
             parser.add_argument(
                 '--yes', '-y',
@@ -1161,10 +1169,10 @@ class Cli:
         yield Command('list-states', task_key, gen_rsync_list)
         yield Command('array-rsync-list', task_key)
 
-        yield Command('array-squeue', task_key,
+        yield Command('array-squeue', task_key, show_all_arrays,
                       help="dump squeue's output for each job id submitted by an array task")
 
-        yield Command('array-summary', task_key, generator_optional, task_selection,
+        yield Command('array-summary', task_key, generator_optional, task_selection, show_all_arrays,
                       help="running and queued task counts of each submitted array job, followed "
                            "by summary (state and step counts) of the array task's children")
 
@@ -2607,17 +2615,20 @@ failures        writes one markdown file per (state, step) of the tasks, named <
 
         def rows():
 
-            if len(submitted_arrays) == 0:
+            array_rows = [
+                row for row in (row_of_array(*submitted) for submitted in submitted_arrays) if row is not None
+            ]
+
+            if len(array_rows) == 0:
                 return
 
             yield ["array_n", "job_id", *squeue_columns, "selection"]
-
-            for array_n, job_id, job_file in submitted_arrays:
-                yield row_of_array(array_n, job_id, job_file)
+            yield from array_rows
 
         squeue_columns = [c.long_code.lower() for c in counted_codes] + ["total", "ram", "cpus", "walltime", "account"]
 
         def row_of_array(array_n, job_id, job_file):
+            """None for an inactive array, unless --show-all"""
 
             def row(cells):
                 # error rows have a single cell, pad them so that filters stay in the last column
@@ -2646,7 +2657,7 @@ failures        writes one markdown file per (state, step) of the tasks, named <
             if p.popen.returncode != 0:
                 if "Invalid job id" in stderr:
                     # slurm has purged the job, it remembers nothing of its tasks anymore
-                    return row(["inactive"])
+                    return row(["inactive"]) if self.parsed_args.show_all else None
                 # any other squeue failure, ex: slurmctld unreachable, report it and
                 # carry on with the other arrays
                 return row([stderr.strip()])
